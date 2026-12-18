@@ -74,28 +74,26 @@ dataset next to the weighted average.
 ## Running it
 
 ```bash
-python -m venv venv
-venv/bin/pip install torch tokenizers numpy matplotlib datasets modal
-venv/bin/pip install -e .          # makes `import llm` work from any folder
+uv sync                            # creates .venv, installs everything in uv.lock, and `llm` in editable mode
 
-venv/bin/python scripts/data_prep/tokenizer_download.py
-venv/bin/python scripts/data_prep/build_dataset.py --dataset pg19 --tokenizer gpt2
-venv/bin/python scripts/data_prep/build_dataset.py --dataset fineweb_edu --tokenizer gpt2 --max-files 1
-venv/bin/python scripts/data_prep/tokenize_dataset.py --dataset shakespeare --tokenizer gpt2   # text already on disk
+uv run scripts/data_prep/tokenizer_download.py
+uv run scripts/data_prep/build_dataset.py --dataset pg19 --tokenizer gpt2
+uv run scripts/data_prep/build_dataset.py --dataset fineweb_edu --tokenizer gpt2 --max-files 1
+uv run scripts/data_prep/tokenize_dataset.py --dataset shakespeare --tokenizer gpt2   # text already on disk
 
-venv/bin/python scripts/pretrain.py new --run-name my_run --dataset pg19 --tokenizer gpt2
-venv/bin/python scripts/pretrain.py new --run-name my_mix --dataset fineweb_edu:0.8,pg19:0.2   # a mixture
-venv/bin/python scripts/pretrain.py resume runs/my_run
-venv/bin/python scripts/sample.py runs/my_run --prompt "It was the best of times"
+uv run scripts/pretrain.py new --run-name my_run --dataset pg19 --tokenizer gpt2
+uv run scripts/pretrain.py new --run-name my_mix --dataset fineweb_edu:0.8,pg19:0.2   # a mixture
+uv run scripts/pretrain.py resume runs/my_run
+uv run scripts/sample.py runs/my_run --prompt "It was the best of times"
 ```
 
-On Modal (the data lives on the `llm-data` volume):
+On Modal (the data lives on the `llm-data` volume; run `uv run modal setup` once per machine to sign in):
 
 ```bash
-venv/bin/modal run --detach cloud/modal_data.py --step build --dataset pg19 --tokenizer gpt2
-venv/bin/modal run --detach cloud/modal_data.py --step build --dataset fineweb_edu --tokenizer gpt2 --max-files 10
-venv/bin/modal run --detach cloud/modal_train.py --args "new --run-name my_run"
-venv/bin/modal run cloud/modal_sample.py --args "runs/my_run --prompt 'Once upon a time'"
-venv/bin/modal deploy cloud/modal_train.py                       # once, and after code changes: the sweep calls it
-venv/bin/modal run --detach cloud/modal_sweep.py --phase lr      # see the script for the phases
+uv run modal run --detach cloud/modal_data.py --step build --dataset pg19 --tokenizer gpt2
+uv run modal run --detach cloud/modal_data.py --step build --dataset fineweb_edu --tokenizer gpt2 --max-files 10
+uv run modal run --detach cloud/modal_train.py --args "new --run-name my_run"
+uv run modal run cloud/modal_sample.py --args "runs/my_run --prompt 'Once upon a time'"
+uv run modal deploy cloud/modal_train.py                       # once, and after code changes: the sweep calls it
+uv run modal run --detach cloud/modal_sweep.py --phase lr      # see the script for the phases
 ```
