@@ -7,15 +7,16 @@ A decoder-only transformer written in PyTorch, growing step by step from a basic
 | Component | Implementation |
 |---|---|
 | Architecture | Decoder-only transformer, pre-norm residual blocks |
-| Attention | Multi-head causal self-attention with a **Triton FlashAttention kernel** (`llm/flash_attention.py`) |
+| Attention | Causal self-attention with **grouped-query attention** (GQA: each K/V head shared by a group of query heads) and a **Triton FlashAttention kernel** (`llm/flash_attention.py`) |
 | Normalization | RMSNorm with a **hand-written backward pass** |
 | Embedding | Lookup with a **hand-written backward pass** (scatter-add of gradients) |
+| Feed-forward | Gated (ReGLU-style): softplus gate × linear projection, then down projection |
 | Activation | Softplus ("smooth ReLU") with a **hand-written backward pass** |
-| Positional encoding | Sinusoidal |
+| Positional encoding | Rotary (RoPE), applied to Q and K in attention |
 | Initialization | GPT-2 style, with scaled residual projections |
 | Tokenizer | Byte-level BPE (Hugging Face `tokenizers`); the current one is GPT-2's plus chat special tokens |
 | Training | Muon (compiled, on the hidden matrices) + AdamW (embeddings, output, gains), warmup + WSD or cosine schedule, bf16 autocast, `torch.compile`, gradient accumulation, resumable checkpoints, branching from the pre-decay checkpoint or any kept step |
-| Inference | Temperature and top-p sampling |
+| Inference | KV cache (stores the un-expanded GQA heads), CUDA-graphed decode (or `torch.compile` with `--compile`), temperature and top-p sampling |
 | Cloud | Data building, training, profiling and sampling on Modal GPUs |
 
 ## Results so far
@@ -23,7 +24,9 @@ A decoder-only transformer written in PyTorch, growing step by step from a basic
 | Model | Data | Validation loss (nats/token) |
 |---|---|---|
 | 1.3M, 4 layers (first version) | Shakespeare, 1.8M tokens | 3.70 |
-| 162M `gpt2_small` | PG-19, 3.07B tokens | **3.097** |
+| 162M `gpt2_small` | PG-19, 3.07B tokens | 3.097 |
+| 153M GQA + Muon (`muon_v2`) | PG-19 (GPT-2 tokenizer), 1.54B tokens | 2.896 |
+| 540M `gqa_d1344` (`big_d1344`) | FineWeb-Edu 90% + PG-19 10%, 13.6B tokens | **2.702** |
 
 Losses on different datasets and tokenizers aren't comparable. Run details are in the project notes.
 
@@ -50,7 +53,9 @@ scripts/                 things you run
     tokenize_dataset.py  text/ -> data/datasets/<ds>/tokens/<tokenizer>/
     build_dataset.py     Hugging Face -> tokens directly, no text (FineWeb-Edu)
 cloud/                   the same jobs on Modal (modal_data, modal_train, modal_profile, modal_sample),
-                         plus modal_sweep: hyperparameter / scaling-law sweeps of many runs in parallel
+                         plus modal_sweep: hyperparameter / scaling-law sweeps of many runs in parallel,
+                         modal_decode_bench: sampling speed and correctness, and
+                         modal_position_loss: validation loss at each position in the context window
 scratch/                 experiments, not kept in git
 data/
   tokenizers/<name>.json
