@@ -1,6 +1,5 @@
-# Makes the llm/ package importable from anywhere. Install once per venv, from the LLM folder:
-#   venv/bin/pip install -e .
-# "-e" (editable) means edits to llm/*.py take effect immediately, no reinstall needed.
+# Managed with uv. From the LLM folder, `uv sync` creates/updates .venv and installs llm/ in
+# editable mode, so edits to llm/*.py take effect immediately. Run scripts with `uv run ...`.
 [build-system]
 requires = ["setuptools>=64"]  # 64+ for editable installs
 build-backend = "setuptools.build_meta"
@@ -8,7 +7,33 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "llm"
 version = "0.1.0"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
+dependencies = [
+    "datasets",      # llm/datasets.py (Hugging Face streaming for data prep)
+    "matplotlib",    # llm/train_utils.py plots, scripts/analyze_sweep.py
+    "numpy",         # llm/data.py, llm/shards.py
+    "tokenizers>=0.23.3",
+    "torch>=2.7.0",
+    "triton>=3.3.0; sys_platform == 'linux'",
+    "triton-windows>=3.3.0; sys_platform == 'win32'",
+]
+
+# Installed by `uv sync` by default, but not needed to use the llm package itself.
+[dependency-groups]
+dev = [
+    "modal",         # cloud/*.py launchers
+]
 
 [tool.setuptools]
 packages = ["llm"]
+
+# Route PyTorch to the CUDA 12.8 index on Windows and Linux (and standard PyPI on Mac)
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
