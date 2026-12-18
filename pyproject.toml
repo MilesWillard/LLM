@@ -1,0 +1,14 @@
+# Makes the llm/ package importable from anywhere. Install once per venv, from the LLM folder:
+#   venv/bin/pip install -e .
+# "-e" (editable) means edits to llm/*.py take effect immediately, no reinstall needed.
+[build-system]
+requires = ["setuptools>=64"]  # 64+ for editable installs
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm"
+version = "0.1.0"
+requires-python = ">=3.9"
+
+[tool.setuptools]
+packages = ["llm"]

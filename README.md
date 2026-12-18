@@ -1,0 +1,101 @@
+# A transformer language model built from first principles
+
+A decoder-only transformer written in PyTorch, growing step by step from a basic transformer toward a modern LLM. The core operations (RMSNorm, the activation, the embedding lookup) have hand-derived backward passes, and attention is a hand-written Triton FlashAttention kernel (forward and backward).
+
+## What's implemented
+
+| Component | Implementation |
+|---|---|
+| Architecture | Decoder-only transformer, pre-norm residual blocks |
+| Attention | Multi-head causal self-attention with a **Triton FlashAttention kernel** (`llm/flash_attention.py`) |
+| Normalization | RMSNorm with a **hand-written backward pass** |
+| Embedding | Lookup with a **hand-written backward pass** (scatter-add of gradients) |
+| Activation | Softplus ("smooth ReLU") with a **hand-written backward pass** |
+| Positional encoding | Sinusoidal |
+| Initialization | GPT-2 style, with scaled residual projections |
+| Tokenizer | Byte-level BPE (Hugging Face `tokenizers`); the current one is GPT-2's plus chat special tokens |
+| Training | Muon (compiled, on the hidden matrices) + AdamW (embeddings, output, gains), warmup + WSD or cosine schedule, bf16 autocast, `torch.compile`, gradient accumulation, resumable checkpoints, branching from the pre-decay checkpoint or any kept step |
+| Inference | Temperature and top-p sampling |
+| Cloud | Data building, training, profiling and sampling on Modal GPUs |
+
+## Results so far
+
+| Model | Data | Validation loss (nats/token) |
+|---|---|---|
+| 1.3M, 4 layers (first version) | Shakespeare, 1.8M tokens | 3.70 |
+| 162M `gpt2_small` | PG-19, 3.07B tokens | **3.097** |
+
+Losses on different datasets and tokenizers aren't comparable. Run details are in the project notes.
+
+## Layout
+
+```
+llm/                     the library: imported, never run directly
+  paths.py               every project folder, defined once
+  config.py              ModelConfig + PRESETS, TrainConfig, device/dtype
+  model.py               the transformer and its custom autograd Functions
+  flash_attention.py     Triton FlashAttention
+  datasets.py            the dataset registry: Hugging Face source, splits, held-out val/test
+  shards.py              writing token shards + done/ records of what's been built
+  data.py                token shards -> batches (one dataset or a mixture), evaluation windows, dataset stats
+  train_utils.py         checkpoints, LR schedules, evaluation, CSV logs, plots
+scripts/                 things you run
+  pretrain.py            new / resume / branch a pretraining run
+  sample.py              generate text from a checkpoint
+  profile_pretrain.py    speed and memory profile of real training steps
+  analyze_sweep.py       plots and scaling-law fits for the sweep results in sweeps/
+  data_prep/
+    text_download.py     Hugging Face dataset -> data/datasets/<ds>/text/   (small datasets, reading)
+    tokenizer_download.py  save a tokenizer to data/tokenizers/<name>.json
+    tokenize_dataset.py  text/ -> data/datasets/<ds>/tokens/<tokenizer>/
+    build_dataset.py     Hugging Face -> tokens directly, no text (FineWeb-Edu)
+cloud/                   the same jobs on Modal (modal_data, modal_train, modal_profile, modal_sample),
+                         plus modal_sweep: hyperparameter / scaling-law sweeps of many runs in parallel
+scratch/                 experiments, not kept in git
+data/
+  tokenizers/<name>.json
+  datasets/<ds>/text/<split>/*.txt
+  datasets/<ds>/tokens/<tokenizer>/<split>/*.bin   (uint16; splits: train, validation, sometimes test)
+  datasets/<ds>/tokens/<tokenizer>/done/*.json     what each source file produced (tokens, text bytes)
+runs/<name>/             config.json, logs, ckpt/, final.pt, loss.png
+profiles/                profiler output
+sweeps/                  sweep results: <phase>.csv (one row per run) and <phase>_evals.csv (loss curves)
+```
+
+## Data
+
+Datasets are listed once, in `llm/datasets.py`. FineWeb-Edu (`sample-100BT`) only has a train split, so
+0.05% of its documents each are held out as validation and test, chosen by a hash of the document id.
+Big datasets are tokenized straight from Hugging Face, one source file at a time (in parallel on Modal),
+without keeping the text. A run can train on several datasets at once (`--dataset a:0.8,b:0.2`, all made
+with the same tokenizer): each batch row picks its dataset by weight, and `eval.csv` gets a val loss per
+dataset next to the weighted average.
+
+## Running it
+
+```bash
+python -m venv venv
+venv/bin/pip install torch tokenizers numpy matplotlib datasets modal
+venv/bin/pip install -e .          # makes `import llm` work from any folder
+
+venv/bin/python scripts/data_prep/tokenizer_download.py
+venv/bin/python scripts/data_prep/build_dataset.py --dataset pg19 --tokenizer gpt2
+venv/bin/python scripts/data_prep/build_dataset.py --dataset fineweb_edu --tokenizer gpt2 --max-files 1
+venv/bin/python scripts/data_prep/tokenize_dataset.py --dataset shakespeare --tokenizer gpt2   # text already on disk
+
+venv/bin/python scripts/pretrain.py new --run-name my_run --dataset pg19 --tokenizer gpt2
+venv/bin/python scripts/pretrain.py new --run-name my_mix --dataset fineweb_edu:0.8,pg19:0.2   # a mixture
+venv/bin/python scripts/pretrain.py resume runs/my_run
+venv/bin/python scripts/sample.py runs/my_run --prompt "It was the best of times"
+```
+
+On Modal (the data lives on the `llm-data` volume):
+
+```bash
+venv/bin/modal run --detach cloud/modal_data.py --step build --dataset pg19 --tokenizer gpt2
+venv/bin/modal run --detach cloud/modal_data.py --step build --dataset fineweb_edu --tokenizer gpt2 --max-files 10
+venv/bin/modal run --detach cloud/modal_train.py --args "new --run-name my_run"
+venv/bin/modal run cloud/modal_sample.py --args "runs/my_run --prompt 'Once upon a time'"
+venv/bin/modal deploy cloud/modal_train.py                       # once, and after code changes: the sweep calls it
+venv/bin/modal run --detach cloud/modal_sweep.py --phase lr      # see the script for the phases
+```

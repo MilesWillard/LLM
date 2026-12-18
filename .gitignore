@@ -1,0 +1,12 @@
+.DS_Store
+__pycache__/
+log/
+_to_delete/
+scratch/
+*.egg-info/
+runs/
+sweeps/
+venv/
+.venv/
+profiles/
+data/
