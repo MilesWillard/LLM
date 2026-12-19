@@ -3,6 +3,7 @@
 Run from the LLM folder with your venv:
   venv/bin/modal run cloud/modal_sample.py --args "runs/scaled_residual_init --prompt 'It was the best of times' --seed 1"
   venv/bin/modal run cloud/modal_sample.py --args "runs/gpt2_small --prompt 'Once upon a time' --num-samples 3"
+  venv/bin/modal run cloud/modal_sample.py --args "runs/big_d1344 --draft runs/sw_scale_d384_C3e+17 --prompt 'The sun' --num-samples 3"
   venv/bin/modal run cloud/modal_sample.py --args "..." --profile        # cProfile: where the time goes
   venv/bin/modal run cloud/modal_sample.py --args "..." --env "TRITON_PRINT_AUTOTUNING=1 TORCH_LOGS=recompiles"
 
@@ -108,6 +109,8 @@ def main(args: str, env: str = "", profile: bool = False, gpu: str = GPU):
     if "--prompt" not in argv:
         raise SystemExit("add --prompt '...' to --args: sample.py can't ask for one on Modal")
     ensure_on_volume(argv[0])
+    if "--draft" in argv:
+        ensure_on_volume(argv[argv.index("--draft") + 1])
     env_vars = dict(kv.split("=", 1) for kv in shlex.split(env))
     fn = sample if gpu == GPU else sample.with_options(gpu=gpu)
     code, prof = fn.remote(argv, env_vars, profile)
