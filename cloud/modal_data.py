@@ -50,7 +50,7 @@ VOL = "/vol"
 volume = modal.Volume.from_name("llm-data", create_if_missing=True)
 
 image = (modal.Image.debian_slim(python_version="3.12")
-         .pip_install("datasets", "tokenizers", "numpy", "pyarrow")
+         .pip_install("datasets", "tokenizers==1.0.0", "numpy", "pyarrow")
          .env({"PYTHONPATH": REMOTE_LLM})  # so `import llm` works (llm/datasets.py, llm/shards.py)
          .add_local_dir(LLM / "llm", f"{REMOTE_LLM}/llm", ignore=lambda p: p.suffix != ".py"))
 app = modal.App("llm-data", image=image)
@@ -98,7 +98,7 @@ def build_file(dataset: str, tokenizer_name: str, hf_split: str, index: int):
     source = source_name(hf_split, f"f{index:05d}")  # e.g. train-f00012
     if is_done(tokens_root, source):
         return source, None
-    tokenizer = Tokenizer.from_file(str(tokenizer_file(tokenizer_name)))
+    tokenizer = Tokenizer.from_file(str(tokenizer_file(tokenizer_name))).compile()
     counts = tokenize_rows(iter_rows(spec, hf_split, index), lambda row: split_of(row, spec, our_split),
                            spec.text_field, tokenizer, tokens_root, dataset, source,
                            sha256(tokenizer_file(tokenizer_name)), log=lambda m: print(m, flush=True))
@@ -288,7 +288,7 @@ def fix_migrate():
     root = Path(VOL)
     tok, new_tok = root / "tokenizers" / "pg19_bpe50k.json", root / "tokenizers" / "shakespeare_bpe2k.json"
     if tok.exists():
-        n = Tokenizer.from_file(str(tok)).get_vocab_size()
+        n = Tokenizer.from_file(str(tok)).compile().get_vocab_size()
         if n > 2000:
             raise SystemExit(f"/tokenizers/pg19_bpe50k.json has {n:,} tokens, so it isn't Shakespeare's: leaving it")
         if new_tok.exists():

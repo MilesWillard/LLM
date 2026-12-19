@@ -42,7 +42,7 @@ image = (
     modal.Image.debian_slim(python_version="3.12")
     # CUDA 12.8+ build of PyTorch (brings a matching Triton): required for Blackwell / sm_120
     .pip_install("torch", index_url="https://download.pytorch.org/whl/cu128")
-    .pip_install("numpy", "matplotlib", "tokenizers")  # profile_pretrain imports pretrain.py, which imports tokenizers
+    .pip_install("numpy", "matplotlib", "tokenizers==1.0.0")  # profile_pretrain imports pretrain.py, which imports tokenizers
     .env({"TRITON_DEFAULT_FP_FUSION": "1"})
     .env({"PYTHONPATH": REMOTE_LLM})  # so `import llm` works, like `pip install -e .` on your Mac
     .add_local_dir(LLM / "llm", f"{REMOTE_LLM}/llm", ignore=lambda p: p.suffix != ".py")

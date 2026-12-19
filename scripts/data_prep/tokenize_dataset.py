@@ -20,7 +20,7 @@ p.add_argument("--dataset", required=True)
 p.add_argument("--tokenizer", default="gpt2", help="data/tokenizers/<name>.json")
 args = p.parse_args()
 
-tokenizer = Tokenizer.from_file(str(tokenizer_path(args.tokenizer)))
+tokenizer = Tokenizer.from_file(str(tokenizer_path(args.tokenizer))).compile()
 tok_hash = sha256(tokenizer_path(args.tokenizer))
 tokens_root = DATA_PATH / args.dataset / 'tokens' / args.tokenizer
 check_no_legacy_shards(tokens_root)

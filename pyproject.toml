@@ -7,12 +7,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "llm"
 version = "0.1.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "datasets",      # llm/datasets.py (Hugging Face streaming for data prep)
     "matplotlib",    # llm/train_utils.py plots, scripts/analyze_sweep.py
     "numpy",         # llm/data.py, llm/shards.py
-    "tokenizers>=0.23.3",
+    "tokenizers>=1.0",
     "torch>=2.7.0",
     "triton>=3.3.0; sys_platform == 'linux'",
     "triton-windows>=3.3.0; sys_platform == 'win32'",

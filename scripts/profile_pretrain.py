@@ -184,7 +184,7 @@ def main(argv=None):
 
     torch.manual_seed(cfg.seed)
     # vocab from the tokenizer, like `pretrain.py new` (a copy, so PRESETS itself isn't changed)
-    model_cfg = replace(PRESETS[args.preset], vocab=Tokenizer.from_file(str(data.tokenizer_path(cfg.tokenizer))).get_vocab_size())
+    model_cfg = replace(PRESETS[args.preset], vocab=Tokenizer.from_file(str(data.tokenizer_path(cfg.tokenizer))).compile().get_vocab_size())
 
     # ---- data: exactly what pretrain.py loads ----
     sources = data.load_mixture(cfg.mixture, cfg.tokenizer)

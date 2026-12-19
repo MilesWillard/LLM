@@ -32,7 +32,7 @@ runs_volume = modal.Volume.from_name("llm-runs", create_if_missing=True)
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .pip_install("torch", index_url="https://download.pytorch.org/whl/cu128")
-    .pip_install("numpy", "matplotlib", "tokenizers")
+    .pip_install("numpy", "matplotlib", "tokenizers==1.0.0")
     .env({"TRITON_DEFAULT_FP_FUSION": "1"})
     .env({"PYTHONPATH": REMOTE_LLM})  # so `import llm` works, like `pip install -e .` on your Mac
     .add_local_dir(LLM / "llm", f"{REMOTE_LLM}/llm", ignore=lambda p: p.suffix != ".py")
@@ -54,7 +54,7 @@ def sample(args: list[str], env: dict[str, str], profile: bool):
 
     # Keep three caches on the data volume, one folder per GPU type, so only the first run on a GPU type
     # pays for them: Triton's (compiled kernels + FlashAttention autotune results), Inductor's (the
-    # --compile decode step, per model size), and the CUDA driver's JIT cache (PyTorch kernels that ship as
+    # compiled decode step, per model size), and the CUDA driver's JIT cache (PyTorch kernels that ship as
     # PTX get compiled on first use: ~13 s of startup on the RTX PRO 6000 without it, ~1 s with it).
     # The JIT cache is only valid for one driver version and Modal hosts run different ones, so it gets a
     # folder per driver too; otherwise hosts with different drivers keep wiping each other's cache.

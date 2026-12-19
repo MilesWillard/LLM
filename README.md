@@ -16,7 +16,7 @@ A decoder-only transformer written in PyTorch, growing step by step from a basic
 | Initialization | GPT-2 style, with scaled residual projections |
 | Tokenizer | Byte-level BPE (Hugging Face `tokenizers`); the current one is GPT-2's plus chat special tokens |
 | Training | Muon (compiled, on the hidden matrices) + AdamW (embeddings, output, gains), warmup + WSD or cosine schedule, bf16 autocast, `torch.compile`, gradient accumulation, resumable checkpoints, branching from the pre-decay checkpoint or any kept step |
-| Inference | KV cache (stores the un-expanded GQA heads), CUDA-graphed decode (or `torch.compile` with `--compile`), temperature and top-p sampling |
+| Inference | KV cache (stores the un-expanded GQA heads), decode step under `torch.compile` (`reduce-overhead`, eager prefill), temperature and top-p sampling |
 | Cloud | Data building, training, profiling and sampling on Modal GPUs |
 
 ## Results so far

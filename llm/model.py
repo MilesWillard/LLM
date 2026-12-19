@@ -127,7 +127,7 @@ class MaskedAttention(nn.Module):
         return torch.cat((-x2, x1), dim=-1)
 
     def apply_rotary_pos_emb(self,q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
-        # q, k shape: (batch, head, context, dim); cos, sin: (1, 1, context, dim), already in q's dtype
+        # q, k shape: (batch, context, head, dim); cos, sin: (1, context, 1, dim), already in q's dtype
         # (Transformer.forward casts them), so q and k stay bf16 under autocast instead of being
         # promoted to fp32 and cast back to bf16 by flash_attention.
 
@@ -142,15 +142,15 @@ class MaskedAttention(nn.Module):
         H, Hkv, dk, dv = self.heads, self.kv_heads, self.dk, self.dv
         # One matmul computes every head of Q, K and V
         Q, K, V = (x @ self.w_qkv).split([H * dk, Hkv * dk, Hkv * dv], dim=-1)
-        # (B, C, H*d) -> (B, H, C, d), the layout flash_attention expects
-        Q = Q.view(B, C, H, dk).transpose(1, 2)
-        K = K.view(B, C, Hkv, dk).transpose(1, 2)
-        V = V.view(B, C, Hkv, dv).transpose(1, 2)
-        # RoPE before expanding, so it's applied to Hkv heads of K, not H
+        # (B, C, H*d) -> (B, C, H, d), the layout flash_attention expects
+        Q = Q.view(B, C, H, dk)
+        K = K.view(B, C, Hkv, dk)
+        V = V.view(B, C, Hkv, dv)
         Q, K = self.apply_rotary_pos_emb(Q,K,cos,sin)
         if self.use_cache:
-            self.cache_k.index_copy_(2, pos, K)
-            self.cache_v.index_copy_(2, pos, V)
+            # The cache is (B, Hkv, T, d), the layout the decode matmuls below need
+            self.cache_k.index_copy_(2, pos, K.transpose(1, 2))
+            self.cache_v.index_copy_(2, pos, V.transpose(1, 2))
             if C == 1:
                 # Decode: one token attends to the whole cache, with positions after `pos` masked out.
                 # Fixed shapes (no [:pos+1] slice) and pos as a tensor, so the step can be captured in a
@@ -165,16 +165,10 @@ class MaskedAttention(nn.Module):
                 return QKV @ self.w_o
             # Otherwise this is the prefill: positions 0..C-1, so causal attention over the new K/V
             # below is the same as attending to the cache.
-        if Hkv != H:
-            # GQA: copy each K/V head to the H // Hkv query heads of its group (query head h uses
-            # K/V head h // (H // Hkv)), so the kernel sees ordinary multi-head shapes. In backward,
-            # autograd sums the copies' gradients back into the shared head.
-            K = K.repeat_interleave(H // Hkv, dim=1)
-            V = V.repeat_interleave(H // Hkv, dim=1)
+        # GQA: K and V keep their Hkv heads; the kernels read K/V head h // (H // Hkv) for query head h
         QKV = flash_attention(Q,K,V)
-        # (batch, heads, context, dv) -> (batch, context, heads*dv) before the output projection
-        batch_size, _, context, _ = QKV.shape
-        QKV = QKV.transpose(1, 2).reshape(batch_size, context, -1)
+        # (batch, context, heads, dv) -> (batch, context, heads*dv) before the output projection
+        QKV = QKV.view(B, C, H * dv)
         return QKV @ self.w_o
     
 class FeedForward(nn.Module):
@@ -254,9 +248,9 @@ class Transformer(nn.Module):
         t = torch.arange(max_seq_len, dtype=torch.float32)
         freqs = torch.outer(t, freqs)
         
-        # Duplicate to match full `dim` for split-half multiplication: shape (1, 1, max_seq_len, dim)
+        # Duplicate to match full `dim` for split-half multiplication: shape (1, max_seq_len, 1, dim)
         emb = torch.cat((freqs, freqs), dim=-1)
-        return emb.cos()[None, None, :, :], emb.sin()[None, None, :, :]
+        return emb.cos()[None, :, None, :], emb.sin()[None, :, None, :]
                        
     def forward(self,x,targets=None,pos=None):
         x = self.embed(x)
@@ -272,11 +266,11 @@ class Transformer(nn.Module):
         # The cast is of a (context, head_size) table, once per forward, not of Q and K in every layer.
         qk_dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
         if pos is None:
-            cos = self.rope_cos[:, :, :context].to(qk_dtype)
-            sin = self.rope_sin[:, :, :context].to(qk_dtype)
+            cos = self.rope_cos[:, :context].to(qk_dtype)
+            sin = self.rope_sin[:, :context].to(qk_dtype)
         else:
-            cos = self.rope_cos[:, :, pos].to(qk_dtype)
-            sin = self.rope_sin[:, :, pos].to(qk_dtype)
+            cos = self.rope_cos[:, pos].to(qk_dtype)
+            sin = self.rope_sin[:, pos].to(qk_dtype)
         for block in self.blocks:
             x = block(x,cos,sin,pos)
         x = self.RMS(x)
