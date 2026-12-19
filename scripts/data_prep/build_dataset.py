@@ -27,7 +27,7 @@ p.add_argument("--max-files", type=int, default=None, help="only the first N sou
 args = p.parse_args()
 
 spec = get_spec(args.dataset)
-tokenizer = Tokenizer.from_file(str(tokenizer_path(args.tokenizer)))
+tokenizer = Tokenizer.from_file(str(tokenizer_path(args.tokenizer))).compile()
 tok_hash = sha256(tokenizer_path(args.tokenizer))
 tokens_root = DATA_PATH / args.dataset / 'tokens' / args.tokenizer
 check_no_legacy_shards(tokens_root)

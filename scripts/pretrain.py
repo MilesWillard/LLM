@@ -104,7 +104,7 @@ def main():
         run_dir = RUNS_PATH / args.run_name
         model_cfg = PRESETS[args.preset]
         train_cfg = replace(TrainConfig(), **overrides_from(args, {f.name for f in fields(TrainConfig)}))
-        model_cfg.vocab = Tokenizer.from_file(str(data.tokenizer_path(train_cfg.tokenizer))).get_vocab_size()
+        model_cfg.vocab = Tokenizer.from_file(str(data.tokenizer_path(train_cfg.tokenizer))).compile().get_vocab_size()
         init_from = None
     elif args.mode == "resume":
         run_dir = args.run_dir
