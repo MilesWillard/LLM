@@ -68,10 +68,10 @@ def position_loss(runs: list[tuple[str, str]], windows: int, dataset: str, token
             h = h * math.sqrt(h.shape[-1])
         qk = torch.bfloat16
         if variant == "sinusoidal":                          # cos=1, sin=0: the rotation is exactly the identity
-            cos = torch.ones_like(m.rope_cos[:, :, :C], dtype=qk)
-            sin = torch.zeros_like(m.rope_sin[:, :, :C], dtype=qk)
+            cos = torch.ones_like(m.rope_cos[:, :C], dtype=qk)
+            sin = torch.zeros_like(m.rope_sin[:, :C], dtype=qk)
         else:
-            cos, sin = m.rope_cos[:, :, :C].to(qk), m.rope_sin[:, :, :C].to(qk)
+            cos, sin = m.rope_cos[:, :C].to(qk), m.rope_sin[:, :C].to(qk)
         for block in m.blocks:
             h = block(h, cos, sin)
         logits = m.decode(m.RMS(h))

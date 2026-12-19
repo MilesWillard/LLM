@@ -24,10 +24,13 @@ AUTOTUNE_CONFIGS = [
 # Older Triton versions don't have the option; there autotuning just happens every process, as before.
 AUTOTUNE_CACHE = {'cache_results': True} if 'cache_results' in inspect.signature(triton.autotune).parameters else {}
 
-@triton.autotune(configs=AUTOTUNE_CONFIGS, key=['CONTEXT_BUCKET', 'DK'], **AUTOTUNE_CACHE)
+@triton.autotune(configs=AUTOTUNE_CONFIGS, key=['DK'], **AUTOTUNE_CACHE)
 @triton.jit
-def forward_kernel(q_ptr,k_ptr,v_ptr,o_ptr,l_ptr,strides_b,strides_h,strides_c,l_strides_b,l_strides_h,CONTEXT,CONTEXT_BUCKET,
-            BLOCK_SIZE_QO: tl.constexpr,BLOCK_SIZE_KV:tl.constexpr,DK: tl.constexpr):
+def forward_kernel(q_ptr,k_ptr,v_ptr,o_ptr,l_ptr,q_strides_b,q_strides_c,q_strides_h,
+                   k_strides_b,k_strides_c,k_strides_h,
+                   v_strides_b,v_strides_c,v_strides_h,
+                   l_strides_b,l_strides_c,l_strides_h,CONTEXT,
+                    BLOCK_SIZE_QO: tl.constexpr,BLOCK_SIZE_KV:tl.constexpr,DK: tl.constexpr):
     # Load the BLOCK_CONTEXT x DIMk block of Q into memory. 
     batch_idx = tl.program_id(0)
     head_idx = tl.program_id(1)
@@ -37,7 +40,7 @@ def forward_kernel(q_ptr,k_ptr,v_ptr,o_ptr,l_ptr,strides_b,strides_h,strides_c,l
     qo_offs_c = (qo_start + tl.arange(0,BLOCK_SIZE_QO))
     offs_d = tl.arange(0,DK)
 
-    qo_2d_ptr = (batch_idx*strides_b + head_idx*strides_h + qo_offs_c[:,None]*strides_c + offs_d[None,:])
+    qo_2d_ptr = (batch_idx*q_strides_b + head_idx*q_strides_h + qo_offs_c[:,None]*q_strides_c + offs_d[None,:])
     qo_mask = (qo_offs_c[:,None] < CONTEXT) & (offs_d[None,:] < DK)
 
     Q = tl.load(q_ptr + qo_2d_ptr,mask=qo_mask,other=0.0)
@@ -53,11 +56,12 @@ def forward_kernel(q_ptr,k_ptr,v_ptr,o_ptr,l_ptr,strides_b,strides_h,strides_c,l
 
         # Stream and load K and V
         kv_offs_c = (kv_start + tl.arange(0,BLOCK_SIZE_KV))
-        kv_2d_ptr = (batch_idx*strides_b + head_idx*strides_h + kv_offs_c[:,None]*strides_c + offs_d[None,:])
+        k_2d_ptr = (batch_idx*k_strides_b + head_idx*k_strides_h + kv_offs_c[:,None]*k_strides_c + offs_d[None,:])
+        v_2d_ptr = (batch_idx*v_strides_b + head_idx*v_strides_h + kv_offs_c[:,None]*v_strides_c + offs_d[None,:])
         kv_mask = (kv_offs_c[:,None] < CONTEXT) & (offs_d[None,:] < DK)
 
-        K = tl.load(k_ptr + kv_2d_ptr,mask=kv_mask,other=0.0)
-        V = tl.load(v_ptr + kv_2d_ptr,mask=kv_mask,other=0.0)
+        K = tl.load(k_ptr + k_2d_ptr,mask=kv_mask,other=0.0)
+        V = tl.load(v_ptr + v_2d_ptr,mask=kv_mask,other=0.0)
 
         # Multiply Q and K^T, implement online softmax, and multiply by V
         S = tl.dot(Q,tl.trans(K))* (1.0 / tl.sqrt(DK * 1.0))
@@ -80,14 +84,19 @@ def forward_kernel(q_ptr,k_ptr,v_ptr,o_ptr,l_ptr,strides_b,strides_h,strides_c,l
 
     # Write O and L to memory
     tl.store(o_ptr+qo_2d_ptr,O,mask=qo_mask)
-    l_offs = (batch_idx*l_strides_b + head_idx*l_strides_h + qo_offs_c)
+    l_offs = (batch_idx*l_strides_b + head_idx*l_strides_h + qo_offs_c*l_strides_c)
     l_mask = qo_offs_c < CONTEXT
     tl.store(l_ptr + l_offs, L, mask=l_mask)
 
-@triton.autotune(configs=AUTOTUNE_CONFIGS, key=['CONTEXT_BUCKET', 'DK'], **AUTOTUNE_CACHE)
+@triton.autotune(configs=AUTOTUNE_CONFIGS, key=['DK'], **AUTOTUNE_CACHE)
 @triton.jit
-def backward_kernel(q_ptr,k_ptr,v_ptr,grad_ptr,l_ptr,d_ptr,dk_ptr,dv_ptr,strides_b,strides_h,
-                    strides_c,l_strides_b,l_strides_h,CONTEXT,CONTEXT_BUCKET,BLOCK_SIZE_QO: tl.constexpr,BLOCK_SIZE_KV:tl.constexpr,DK: tl.constexpr):
+def backward_kernel(q_ptr,k_ptr,v_ptr,grad_ptr,l_ptr,d_ptr,dk_ptr,dv_ptr,q_strides_b,q_strides_c,q_strides_h,
+                    k_strides_b,k_strides_c,k_strides_h,
+                    v_strides_b,v_strides_c,v_strides_h,
+                    dk_strides_b,dk_strides_c,dk_strides_h,
+                    dv_strides_b,dv_strides_c,dv_strides_h,
+                    l_strides_b,l_strides_c,l_strides_h,CONTEXT,
+                    BLOCK_SIZE_QO: tl.constexpr,BLOCK_SIZE_KV:tl.constexpr,DK: tl.constexpr):
     # Load the BLOCK_CONTEXT x DIMk blocks of K, V into memory. 
     batch_idx = tl.program_id(0)
     head_idx = tl.program_id(1)
@@ -97,11 +106,13 @@ def backward_kernel(q_ptr,k_ptr,v_ptr,grad_ptr,l_ptr,d_ptr,dk_ptr,dv_ptr,strides
     kv_offs_c = (kv_start + tl.arange(0,BLOCK_SIZE_KV))
     offs_d = tl.arange(0,DK)
     
-    kv_2d_ptr = (batch_idx*strides_b + head_idx*strides_h + kv_offs_c[:,None]*strides_c + offs_d[None,:])
+    k_2d_ptr = (batch_idx*k_strides_b + head_idx*k_strides_h + kv_offs_c[:,None]*k_strides_c + offs_d[None,:])
+    v_2d_ptr = (batch_idx*v_strides_b + head_idx*v_strides_h + kv_offs_c[:,None]*v_strides_c + offs_d[None,:])
+
     kv_mask = (kv_offs_c[:,None] < CONTEXT) & (offs_d[None,:] < DK)
 
-    K = tl.load(k_ptr + kv_2d_ptr,mask=kv_mask,other=0.0)
-    V = tl.load(v_ptr + kv_2d_ptr,mask=kv_mask,other=0.0)
+    K = tl.load(k_ptr + k_2d_ptr,mask=kv_mask,other=0.0)
+    V = tl.load(v_ptr + v_2d_ptr,mask=kv_mask,other=0.0)
 
     # Initialize dK, and dV
     dK = tl.zeros((BLOCK_SIZE_KV,DK),dtype=tl.float32)
@@ -111,10 +122,10 @@ def backward_kernel(q_ptr,k_ptr,v_ptr,grad_ptr,l_ptr,d_ptr,dk_ptr,dv_ptr,strides
     for qo_start in range(kv_start, CONTEXT, BLOCK_SIZE_QO):
         # Stream and load Q, dO, D, L
         qo_offs_c = (qo_start + tl.arange(0,BLOCK_SIZE_QO))
-        qo_2d_ptr = (batch_idx*strides_b + head_idx*strides_h + qo_offs_c[:,None]*strides_c + offs_d[None,:])
+        qo_2d_ptr = (batch_idx*q_strides_b + head_idx*q_strides_h + qo_offs_c[:,None]*q_strides_c + offs_d[None,:])
         qo_mask = (qo_offs_c[:,None] < CONTEXT) & (offs_d[None,:] < DK)
 
-        l_offs = (batch_idx*l_strides_b + head_idx*l_strides_h + qo_offs_c)
+        l_offs = (batch_idx*l_strides_b + head_idx*l_strides_h + qo_offs_c*l_strides_c)
         l_mask = qo_offs_c < CONTEXT
 
         Q = tl.load(q_ptr + qo_2d_ptr,mask=qo_mask,other=0.0)
@@ -133,17 +144,23 @@ def backward_kernel(q_ptr,k_ptr,v_ptr,grad_ptr,l_ptr,d_ptr,dk_ptr,dv_ptr,strides
         dP = tl.dot(dO,tl.trans(V))
         dS = P * (dP - D[:, None]) * (1.0 / tl.sqrt(DK * 1.0))
         dK = dK + tl.dot(tl.trans(dS.to(Q.dtype)), Q)
-    # Write dK and dV to memory
-    tl.store(dk_ptr + kv_2d_ptr,dK,mask=kv_mask)
-    tl.store(dv_ptr + kv_2d_ptr,dV,mask=kv_mask)
+    # Write dK and dV to memory. They are new packed tensors, so they have their own strides: V can be a
+    # view with gaps between its tokens, and its strides would write past the end of dV.
+    dk_2d_ptr = (batch_idx*dk_strides_b + head_idx*dk_strides_h + kv_offs_c[:,None]*dk_strides_c + offs_d[None,:])
+    dv_2d_ptr = (batch_idx*dv_strides_b + head_idx*dv_strides_h + kv_offs_c[:,None]*dv_strides_c + offs_d[None,:])
+    tl.store(dk_ptr + dk_2d_ptr,dK,mask=kv_mask)
+    tl.store(dv_ptr + dv_2d_ptr,dV,mask=kv_mask)
 
 # dQ gets its own kernel (FlashAttention-2 style) instead of atomic adds from every K/V block:
 # one program per Q block loops over the K/V blocks it can see, keeps dQ on-chip, and stores once.
-@triton.autotune(configs=AUTOTUNE_CONFIGS, key=['CONTEXT_BUCKET', 'DK'], **AUTOTUNE_CACHE)
+@triton.autotune(configs=AUTOTUNE_CONFIGS, key=['DK'], **AUTOTUNE_CACHE)
 @triton.jit
 def backward_dq_kernel(q_ptr, k_ptr, v_ptr, grad_ptr, l_ptr, d_ptr, dq_ptr,
-                       strides_b, strides_h, strides_c, l_strides_b, l_strides_h, CONTEXT, CONTEXT_BUCKET,
-                       BLOCK_SIZE_QO: tl.constexpr, BLOCK_SIZE_KV: tl.constexpr, DK: tl.constexpr):
+                        q_strides_b, q_strides_c, q_strides_h, 
+                        k_strides_b, k_strides_c, k_strides_h,
+                        v_strides_b, v_strides_c, v_strides_h,
+                        l_strides_b, l_strides_c, l_strides_h, CONTEXT,
+                        BLOCK_SIZE_QO: tl.constexpr, BLOCK_SIZE_KV: tl.constexpr, DK: tl.constexpr):
     batch_idx = tl.program_id(0)
     head_idx = tl.program_id(1)
     q_block_idx = tl.program_id(2)
@@ -151,10 +168,12 @@ def backward_dq_kernel(q_ptr, k_ptr, v_ptr, grad_ptr, l_ptr, d_ptr, dq_ptr,
     qo_start = q_block_idx * BLOCK_SIZE_QO
     qo_offs_c = qo_start + tl.arange(0, BLOCK_SIZE_QO)
     offs_d = tl.arange(0, DK)
-    base = batch_idx * strides_b + head_idx * strides_h
-    qo_2d_ptr = base + qo_offs_c[:, None] * strides_c + offs_d[None, :]
+    q_base = batch_idx * q_strides_b + head_idx * q_strides_h
+    k_base = batch_idx * k_strides_b + head_idx * k_strides_h
+    v_base = batch_idx * v_strides_b + head_idx * v_strides_h
+    qo_2d_ptr = q_base + qo_offs_c[:, None] * q_strides_c + offs_d[None, :]
     qo_mask = (qo_offs_c[:, None] < CONTEXT) & (offs_d[None, :] < DK)
-    l_offs = batch_idx * l_strides_b + head_idx * l_strides_h + qo_offs_c
+    l_offs = batch_idx * l_strides_b + head_idx * l_strides_h + qo_offs_c*l_strides_c
     l_mask = qo_offs_c < CONTEXT
 
     # Everything about this Q block is loaded once and stays on-chip
@@ -169,10 +188,11 @@ def backward_dq_kernel(q_ptr, k_ptr, v_ptr, grad_ptr, l_ptr, d_ptr, dq_ptr,
     high = tl.minimum(CONTEXT, qo_start + BLOCK_SIZE_QO)
     for kv_start in range(0, high, BLOCK_SIZE_KV):
         kv_offs_c = kv_start + tl.arange(0, BLOCK_SIZE_KV)
-        kv_2d_ptr = base + kv_offs_c[:, None] * strides_c + offs_d[None, :]
+        k_2d_ptr = k_base + kv_offs_c[:, None] * k_strides_c + offs_d[None, :]
+        v_2d_ptr = v_base + kv_offs_c[:, None] * v_strides_c + offs_d[None, :]
         kv_mask = (kv_offs_c[:, None] < CONTEXT) & (offs_d[None, :] < DK)
-        K = tl.load(k_ptr + kv_2d_ptr, mask=kv_mask, other=0.0)
-        V = tl.load(v_ptr + kv_2d_ptr, mask=kv_mask, other=0.0)
+        K = tl.load(k_ptr + k_2d_ptr, mask=kv_mask, other=0.0)
+        V = tl.load(v_ptr + v_2d_ptr, mask=kv_mask, other=0.0)
 
         # Recompute P and dS for this tile, exactly as in the dK/dV kernel
         S = tl.dot(Q, tl.trans(K)) * scale
@@ -186,44 +206,56 @@ def backward_dq_kernel(q_ptr, k_ptr, v_ptr, grad_ptr, l_ptr, d_ptr, dq_ptr,
     # One plain store per Q block: no atomics, no zero-initialized buffer
     tl.store(dq_ptr + qo_2d_ptr, dQ, mask=qo_mask)
 
-# The autotuner re-benchmarks every config for each new key. Keying on the exact length made
-# sampling (which grows the sequence by one token per step) autotune on every token, so the key is
-# the length rounded up to a power of 2: at most ~11 autotunes. CONTEXT_BUCKET is only read by the
-# autotuner; the kernels still use the exact CONTEXT for masking.
-def context_bucket(C: int) -> int:
-    return triton.next_power_of_2(C)
+# The autotuner re-benchmarks every config for each new key
 
 def forward(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor):
-    B, H, C, D = Q.shape
+    B, C, H, D = Q.shape
     out = torch.empty_like(Q)
-    L = torch.empty((B, H, C), device=Q.device, dtype=torch.float32)
-    strides_b,strides_h,strides_c,_ = Q.stride()
-    l_strides_b,l_strides_h,_ = L.stride()
+    L = torch.empty((B, C, H), device=Q.device, dtype=torch.float32)
+    q_strides_b,q_strides_c,q_strides_h,_ = Q.stride()
+    k_strides_b,k_strides_c,k_strides_h,_ = K.stride()
+    v_strides_b,v_strides_c,v_strides_h,_ = V.stride()
+    l_strides_b,l_strides_c,l_strides_h = L.stride()
     # The number of Q blocks depends on BLOCK_SIZE_QO, which the autotuner picks,
     # so the grid is a function Triton calls with the chosen config (meta).
     grid = lambda meta: (B, H, triton.cdiv(C, meta['BLOCK_SIZE_QO']))
     # Block sizes are no longer passed in. CONTEXT and DK go by keyword because the
     # block sizes come before them in the kernel signature.
-    forward_kernel[grid](Q,K,V,out,L,strides_b,strides_h,strides_c,l_strides_b,l_strides_h,C,context_bucket(C),DK=D)
+    forward_kernel[grid](Q,K,V,out,L,q_strides_b,q_strides_c,q_strides_h,
+                         k_strides_b,k_strides_c,k_strides_h,
+                         v_strides_b,v_strides_c,v_strides_h,
+                         l_strides_b,l_strides_c,l_strides_h,C,DK=D)
     return out,L
 
 def backward(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor, O:torch.Tensor, L:torch.Tensor, dO: torch.Tensor):
-    B, H, C, D = Q.shape
+    B, C, H, D = Q.shape
     dQ = torch.empty_like(Q)
     dK = torch.empty_like(K)
     dV = torch.empty_like(V)
-    strides_b,strides_h,strides_c,_ = Q.stride()
-    l_strides_b,l_strides_h,_ = L.stride()
-    Delta = (O.float() * dO.float()).sum(dim=-1)   # shape (B, H, C), fp32
+    q_strides_b,q_strides_c,q_strides_h,_ = Q.stride()
+    k_strides_b,k_strides_c,k_strides_h,_ = K.stride()
+    v_strides_b,v_strides_c,v_strides_h,_ = V.stride()
+    dk_strides_b,dk_strides_c,dk_strides_h,_ = dK.stride()
+    dv_strides_b,dv_strides_c,dv_strides_h,_ = dV.stride()
+    l_strides_b,l_strides_c,l_strides_h = L.stride()
+    Delta = (O.float() * dO.float()).sum(dim=-1)   # shape (B, C, H), fp32
     # The number of Q blocks depends on BLOCK_SIZE_QO, which the autotuner picks,
     # so the grid is a function Triton calls with the chosen config (meta).
     grid = lambda meta: (B, H, triton.cdiv(C, meta['BLOCK_SIZE_KV']))
     # Block sizes are no longer passed in. CONTEXT and DK go by keyword because the
     # block sizes come before them in the kernel signature.
-    backward_kernel[grid](Q,K,V,dO,L,Delta,dK,dV,strides_b,strides_h,strides_c,l_strides_b,l_strides_h,C,context_bucket(C),DK=D)
+    backward_kernel[grid](Q,K,V,dO,L,Delta,dK,dV,q_strides_b,q_strides_c,q_strides_h,
+                          k_strides_b,k_strides_c,k_strides_h,
+                          v_strides_b,v_strides_c,v_strides_h,
+                          dk_strides_b,dk_strides_c,dk_strides_h,
+                          dv_strides_b,dv_strides_c,dv_strides_h,
+                          l_strides_b,l_strides_c,l_strides_h,C,DK=D)
     # dQ: one program per Q block
     grid_dq = lambda meta: (B, H, triton.cdiv(C, meta['BLOCK_SIZE_QO']))
-    backward_dq_kernel[grid_dq](Q,K,V,dO,L,Delta,dQ,strides_b,strides_h,strides_c,l_strides_b,l_strides_h,C,context_bucket(C),DK=D)
+    backward_dq_kernel[grid_dq](Q,K,V,dO,L,Delta,dQ,q_strides_b,q_strides_c,q_strides_h,
+                                k_strides_b,k_strides_c,k_strides_h,
+                                v_strides_b,v_strides_c,v_strides_h,
+                                l_strides_b,l_strides_c,l_strides_h,C,DK=D)
     return dQ, dK, dV
 
 # ---------------------------------------------------------------------------
@@ -241,8 +273,8 @@ def _attn_fwd(q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
 
 @_attn_fwd.register_fake
 def _(q, k, v):
-    B, H, C, _ = q.shape
-    return torch.empty_like(q), q.new_empty((B, H, C), dtype=torch.float32)
+    B, C, H, _ = q.shape
+    return torch.empty_like(q), q.new_empty((B, C, H), dtype=torch.float32)
 
 
 @torch.library.custom_op("flash::attn_bwd", mutates_args=())
@@ -271,14 +303,12 @@ def _backward(ctx, dO, dL):
 _attn_fwd.register_autograd(_backward, setup_context=_setup_context)
 
 
-def flash_attention(q: Tensor, k: Tensor, v: Tensor, is_causal: bool = True) -> Tensor:
-    """Causal attention, a drop-in for F.scaled_dot_product_attention(q, k, v, is_causal=True).
+def flash_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+    """Causal attention, a drop-in for F.scaled_dot_product_attention(q, k, v).
 
-    q, k, v: (batch, heads, seq_len, head_dim), the same layout SDPA uses.
+    q, k, v: (batch, seq_len, heads, head_dim).
     Works with autograd, torch.compile, and torch.autocast (e.g. bfloat16).
     """
-    if not is_causal:
-        raise NotImplementedError("only causal attention is implemented")
 
     # Autocast doesn't know about custom ops, so do what it does for SDPA: cast the inputs
     # to the autocast dtype. The output then comes back in that dtype, same as SDPA.
@@ -291,12 +321,13 @@ def flash_attention(q: Tensor, k: Tensor, v: Tensor, is_causal: bool = True) -> 
         raise ValueError(f"q, k, v must have the same shape, got {tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}")
     if not (q.dtype == k.dtype == v.dtype):
         raise ValueError(f"q, k, v must have the same dtype, got {q.dtype}, {k.dtype}, {v.dtype}")
+    if not q.stride(dim=-1) == 1 or not k.stride(dim=-1) == 1 or not v.stride(dim=-1) == 1:
+        raise ValueError(f"q, k, v must be contiguous in the last dimension (head_dim), got strides {q.stride()}, {k.stride()}, {v.stride()}")
     head_dim = q.shape[-1]
     if head_dim < 16 or head_dim & (head_dim - 1):
         raise ValueError(f"head_dim must be a power of 2 and at least 16, got {head_dim}")
 
-    # The kernels assume q, k, v (and the outputs) share one contiguous layout. In a transformer
-    # q/k/v usually come from .view(...).transpose(1, 2), which isn't contiguous, so copy if needed.
-    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    # q, k and v each have their own strides in the kernels, so k and v can be views with gaps and need no
+    # copy. q must be packed (it is after RoPE), because the output, dO and dQ are accessed with q's strides.
     out, _ = _attn_fwd(q, k, v)
     return out
