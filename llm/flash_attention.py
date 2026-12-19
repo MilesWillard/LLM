@@ -7,7 +7,7 @@ from torch import Tensor
 
 DEVICE = 'cuda'
 
-# Candidate settings. The first call for each (CONTEXT_BUCKET, DK) times all of them and keeps the fastest.
+# Candidate settings. The first call for each (DK, GROUP) times all of them and keeps the fastest.
 # Configs that don't fit in a GPU's on-chip memory are skipped automatically, so this one list
 # works on both the T4 (64 KB shared memory per SM) and the RTX 5070 (~100 KB per block).
 AUTOTUNE_CONFIGS = [
@@ -24,17 +24,19 @@ AUTOTUNE_CONFIGS = [
 # Older Triton versions don't have the option; there autotuning just happens every process, as before.
 AUTOTUNE_CACHE = {'cache_results': True} if 'cache_results' in inspect.signature(triton.autotune).parameters else {}
 
-@triton.autotune(configs=AUTOTUNE_CONFIGS, key=['DK'], **AUTOTUNE_CACHE)
+@triton.autotune(configs=AUTOTUNE_CONFIGS, key=['DK', 'GROUP'], **AUTOTUNE_CACHE)
 @triton.jit
 def forward_kernel(q_ptr,k_ptr,v_ptr,o_ptr,l_ptr,q_strides_b,q_strides_c,q_strides_h,
                    k_strides_b,k_strides_c,k_strides_h,
                    v_strides_b,v_strides_c,v_strides_h,
                    l_strides_b,l_strides_c,l_strides_h,CONTEXT,
-                    BLOCK_SIZE_QO: tl.constexpr,BLOCK_SIZE_KV:tl.constexpr,DK: tl.constexpr):
+                    BLOCK_SIZE_QO: tl.constexpr,BLOCK_SIZE_KV:tl.constexpr,DK: tl.constexpr,GROUP: tl.constexpr):
     # Load the BLOCK_CONTEXT x DIMk block of Q into memory. 
     batch_idx = tl.program_id(0)
     head_idx = tl.program_id(1)
     q_block_idx = tl.program_id(2)
+    # GQA: each K/V head is shared by GROUP consecutive Q heads (GROUP = 1 is ordinary multi-head attention)
+    kv_head_idx = head_idx // GROUP
 
     qo_start = q_block_idx*BLOCK_SIZE_QO
     qo_offs_c = (qo_start + tl.arange(0,BLOCK_SIZE_QO))
@@ -56,8 +58,8 @@ def forward_kernel(q_ptr,k_ptr,v_ptr,o_ptr,l_ptr,q_strides_b,q_strides_c,q_strid
 
         # Stream and load K and V
         kv_offs_c = (kv_start + tl.arange(0,BLOCK_SIZE_KV))
-        k_2d_ptr = (batch_idx*k_strides_b + head_idx*k_strides_h + kv_offs_c[:,None]*k_strides_c + offs_d[None,:])
-        v_2d_ptr = (batch_idx*v_strides_b + head_idx*v_strides_h + kv_offs_c[:,None]*v_strides_c + offs_d[None,:])
+        k_2d_ptr = (batch_idx*k_strides_b + kv_head_idx*k_strides_h + kv_offs_c[:,None]*k_strides_c + offs_d[None,:])
+        v_2d_ptr = (batch_idx*v_strides_b + kv_head_idx*v_strides_h + kv_offs_c[:,None]*v_strides_c + offs_d[None,:])
         kv_mask = (kv_offs_c[:,None] < CONTEXT) & (offs_d[None,:] < DK)
 
         K = tl.load(k_ptr + k_2d_ptr,mask=kv_mask,other=0.0)
@@ -88,7 +90,7 @@ def forward_kernel(q_ptr,k_ptr,v_ptr,o_ptr,l_ptr,q_strides_b,q_strides_c,q_strid
     l_mask = qo_offs_c < CONTEXT
     tl.store(l_ptr + l_offs, L, mask=l_mask)
 
-@triton.autotune(configs=AUTOTUNE_CONFIGS, key=['DK'], **AUTOTUNE_CACHE)
+@triton.autotune(configs=AUTOTUNE_CONFIGS, key=['DK', 'GROUP'], **AUTOTUNE_CACHE)
 @triton.jit
 def backward_kernel(q_ptr,k_ptr,v_ptr,grad_ptr,l_ptr,d_ptr,dk_ptr,dv_ptr,q_strides_b,q_strides_c,q_strides_h,
                     k_strides_b,k_strides_c,k_strides_h,
@@ -96,18 +98,18 @@ def backward_kernel(q_ptr,k_ptr,v_ptr,grad_ptr,l_ptr,d_ptr,dk_ptr,dv_ptr,q_strid
                     dk_strides_b,dk_strides_c,dk_strides_h,
                     dv_strides_b,dv_strides_c,dv_strides_h,
                     l_strides_b,l_strides_c,l_strides_h,CONTEXT,
-                    BLOCK_SIZE_QO: tl.constexpr,BLOCK_SIZE_KV:tl.constexpr,DK: tl.constexpr):
+                    BLOCK_SIZE_QO: tl.constexpr,BLOCK_SIZE_KV:tl.constexpr,DK: tl.constexpr,GROUP: tl.constexpr):
     # Load the BLOCK_CONTEXT x DIMk blocks of K, V into memory. 
     batch_idx = tl.program_id(0)
-    head_idx = tl.program_id(1)
+    kv_head_idx = tl.program_id(1)
     kv_block_idx = tl.program_id(2)
     
     kv_start = kv_block_idx*BLOCK_SIZE_KV
     kv_offs_c = (kv_start + tl.arange(0,BLOCK_SIZE_KV))
     offs_d = tl.arange(0,DK)
     
-    k_2d_ptr = (batch_idx*k_strides_b + head_idx*k_strides_h + kv_offs_c[:,None]*k_strides_c + offs_d[None,:])
-    v_2d_ptr = (batch_idx*v_strides_b + head_idx*v_strides_h + kv_offs_c[:,None]*v_strides_c + offs_d[None,:])
+    k_2d_ptr = (batch_idx*k_strides_b + kv_head_idx*k_strides_h + kv_offs_c[:,None]*k_strides_c + offs_d[None,:])
+    v_2d_ptr = (batch_idx*v_strides_b + kv_head_idx*v_strides_h + kv_offs_c[:,None]*v_strides_c + offs_d[None,:])
 
     kv_mask = (kv_offs_c[:,None] < CONTEXT) & (offs_d[None,:] < DK)
 
@@ -118,59 +120,64 @@ def backward_kernel(q_ptr,k_ptr,v_ptr,grad_ptr,l_ptr,d_ptr,dk_ptr,dv_ptr,q_strid
     dK = tl.zeros((BLOCK_SIZE_KV,DK),dtype=tl.float32)
     dV = tl.zeros((BLOCK_SIZE_KV,DK),dtype=tl.float32)
 
-    # Breaks if columns of K^T are greater than rows of Q for causal mask
-    for qo_start in range(kv_start, CONTEXT, BLOCK_SIZE_QO):
-        # Stream and load Q, dO, D, L
-        qo_offs_c = (qo_start + tl.arange(0,BLOCK_SIZE_QO))
-        qo_2d_ptr = (batch_idx*q_strides_b + head_idx*q_strides_h + qo_offs_c[:,None]*q_strides_c + offs_d[None,:])
-        qo_mask = (qo_offs_c[:,None] < CONTEXT) & (offs_d[None,:] < DK)
+    # GQA: this K/V head is shared by GROUP Q heads, and its gradient is the sum over all of them. One program
+    # handles the whole group and stores once, so no two programs write the same dK/dV block (no atomics).
+    for g in range(GROUP):
+        q_head_idx = kv_head_idx*GROUP + g
+        # Breaks if columns of K^T are greater than rows of Q for causal mask
+        for qo_start in range(kv_start, CONTEXT, BLOCK_SIZE_QO):
+            # Stream and load Q, dO, D, L
+            qo_offs_c = (qo_start + tl.arange(0,BLOCK_SIZE_QO))
+            qo_2d_ptr = (batch_idx*q_strides_b + q_head_idx*q_strides_h + qo_offs_c[:,None]*q_strides_c + offs_d[None,:])
+            qo_mask = (qo_offs_c[:,None] < CONTEXT) & (offs_d[None,:] < DK)
 
-        l_offs = (batch_idx*l_strides_b + head_idx*l_strides_h + qo_offs_c*l_strides_c)
-        l_mask = qo_offs_c < CONTEXT
+            l_offs = (batch_idx*l_strides_b + q_head_idx*l_strides_h + qo_offs_c*l_strides_c)
+            l_mask = qo_offs_c < CONTEXT
 
-        Q = tl.load(q_ptr + qo_2d_ptr,mask=qo_mask,other=0.0)
-        dO = tl.load(grad_ptr + qo_2d_ptr,mask=qo_mask,other=0.0)
-        D = tl.load(d_ptr + l_offs,mask=l_mask,other=0.0)
-        L = tl.load(l_ptr + l_offs,mask=l_mask,other=float('inf'))
+            Q = tl.load(q_ptr + qo_2d_ptr,mask=qo_mask,other=0.0)
+            dO = tl.load(grad_ptr + qo_2d_ptr,mask=qo_mask,other=0.0)
+            D = tl.load(d_ptr + l_offs,mask=l_mask,other=0.0)
+            L = tl.load(l_ptr + l_offs,mask=l_mask,other=float('inf'))
 
-        # Recompute S and P
-        S = tl.dot(Q,tl.trans(K))* (1.0 / tl.sqrt(DK * 1.0))
-        S = tl.where(kv_offs_c[None, :] < CONTEXT, S, -float('inf'))
-        S = tl.where(qo_offs_c[:, None] >= kv_offs_c[None, :],S,-float('inf'))
-        P = tl.exp(S-L[:, None])
+            # Recompute S and P
+            S = tl.dot(Q,tl.trans(K))* (1.0 / tl.sqrt(DK * 1.0))
+            S = tl.where(kv_offs_c[None, :] < CONTEXT, S, -float('inf'))
+            S = tl.where(qo_offs_c[:, None] >= kv_offs_c[None, :],S,-float('inf'))
+            P = tl.exp(S-L[:, None])
 
-        # Update gradients
-        dV = dV + tl.dot(tl.trans(P.to(dO.dtype)), dO)
-        dP = tl.dot(dO,tl.trans(V))
-        dS = P * (dP - D[:, None]) * (1.0 / tl.sqrt(DK * 1.0))
-        dK = dK + tl.dot(tl.trans(dS.to(Q.dtype)), Q)
+            # Update gradients
+            dV = dV + tl.dot(tl.trans(P.to(dO.dtype)), dO)
+            dP = tl.dot(dO,tl.trans(V))
+            dS = P * (dP - D[:, None]) * (1.0 / tl.sqrt(DK * 1.0))
+            dK = dK + tl.dot(tl.trans(dS.to(Q.dtype)), Q)
     # Write dK and dV to memory. They are new packed tensors, so they have their own strides: V can be a
     # view with gaps between its tokens, and its strides would write past the end of dV.
-    dk_2d_ptr = (batch_idx*dk_strides_b + head_idx*dk_strides_h + kv_offs_c[:,None]*dk_strides_c + offs_d[None,:])
-    dv_2d_ptr = (batch_idx*dv_strides_b + head_idx*dv_strides_h + kv_offs_c[:,None]*dv_strides_c + offs_d[None,:])
+    dk_2d_ptr = (batch_idx*dk_strides_b + kv_head_idx*dk_strides_h + kv_offs_c[:,None]*dk_strides_c + offs_d[None,:])
+    dv_2d_ptr = (batch_idx*dv_strides_b + kv_head_idx*dv_strides_h + kv_offs_c[:,None]*dv_strides_c + offs_d[None,:])
     tl.store(dk_ptr + dk_2d_ptr,dK,mask=kv_mask)
     tl.store(dv_ptr + dv_2d_ptr,dV,mask=kv_mask)
 
 # dQ gets its own kernel (FlashAttention-2 style) instead of atomic adds from every K/V block:
 # one program per Q block loops over the K/V blocks it can see, keeps dQ on-chip, and stores once.
-@triton.autotune(configs=AUTOTUNE_CONFIGS, key=['DK'], **AUTOTUNE_CACHE)
+@triton.autotune(configs=AUTOTUNE_CONFIGS, key=['DK', 'GROUP'], **AUTOTUNE_CACHE)
 @triton.jit
 def backward_dq_kernel(q_ptr, k_ptr, v_ptr, grad_ptr, l_ptr, d_ptr, dq_ptr,
                         q_strides_b, q_strides_c, q_strides_h, 
                         k_strides_b, k_strides_c, k_strides_h,
                         v_strides_b, v_strides_c, v_strides_h,
                         l_strides_b, l_strides_c, l_strides_h, CONTEXT,
-                        BLOCK_SIZE_QO: tl.constexpr, BLOCK_SIZE_KV: tl.constexpr, DK: tl.constexpr):
+                        BLOCK_SIZE_QO: tl.constexpr, BLOCK_SIZE_KV: tl.constexpr, DK: tl.constexpr, GROUP: tl.constexpr):
     batch_idx = tl.program_id(0)
     head_idx = tl.program_id(1)
     q_block_idx = tl.program_id(2)
+    kv_head_idx = head_idx // GROUP  # the K/V head this Q head shares, as in the forward kernel
 
     qo_start = q_block_idx * BLOCK_SIZE_QO
     qo_offs_c = qo_start + tl.arange(0, BLOCK_SIZE_QO)
     offs_d = tl.arange(0, DK)
     q_base = batch_idx * q_strides_b + head_idx * q_strides_h
-    k_base = batch_idx * k_strides_b + head_idx * k_strides_h
-    v_base = batch_idx * v_strides_b + head_idx * v_strides_h
+    k_base = batch_idx * k_strides_b + kv_head_idx * k_strides_h
+    v_base = batch_idx * v_strides_b + kv_head_idx * v_strides_h
     qo_2d_ptr = q_base + qo_offs_c[:, None] * q_strides_c + offs_d[None, :]
     qo_mask = (qo_offs_c[:, None] < CONTEXT) & (offs_d[None, :] < DK)
     l_offs = batch_idx * l_strides_b + head_idx * l_strides_h + qo_offs_c*l_strides_c
@@ -210,6 +217,7 @@ def backward_dq_kernel(q_ptr, k_ptr, v_ptr, grad_ptr, l_ptr, d_ptr, dq_ptr,
 
 def forward(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor):
     B, C, H, D = Q.shape
+    group = H // K.shape[2]  # Q heads per K/V head
     out = torch.empty_like(Q)
     L = torch.empty((B, C, H), device=Q.device, dtype=torch.float32)
     q_strides_b,q_strides_c,q_strides_h,_ = Q.stride()
@@ -224,11 +232,13 @@ def forward(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor):
     forward_kernel[grid](Q,K,V,out,L,q_strides_b,q_strides_c,q_strides_h,
                          k_strides_b,k_strides_c,k_strides_h,
                          v_strides_b,v_strides_c,v_strides_h,
-                         l_strides_b,l_strides_c,l_strides_h,C,DK=D)
+                         l_strides_b,l_strides_c,l_strides_h,C,DK=D,GROUP=group)
     return out,L
 
 def backward(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor, O:torch.Tensor, L:torch.Tensor, dO: torch.Tensor):
     B, C, H, D = Q.shape
+    Hkv = K.shape[2]
+    group = H // Hkv  # Q heads per K/V head
     dQ = torch.empty_like(Q)
     dK = torch.empty_like(K)
     dV = torch.empty_like(V)
@@ -239,9 +249,9 @@ def backward(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor, O:torch.Tensor, 
     dv_strides_b,dv_strides_c,dv_strides_h,_ = dV.stride()
     l_strides_b,l_strides_c,l_strides_h = L.stride()
     Delta = (O.float() * dO.float()).sum(dim=-1)   # shape (B, C, H), fp32
-    # The number of Q blocks depends on BLOCK_SIZE_QO, which the autotuner picks,
-    # so the grid is a function Triton calls with the chosen config (meta).
-    grid = lambda meta: (B, H, triton.cdiv(C, meta['BLOCK_SIZE_KV']))
+    # dK and dV: one program per K/V block of each K/V head. The number of blocks depends on BLOCK_SIZE_KV,
+    # which the autotuner picks, so the grid is a function Triton calls with the chosen config (meta).
+    grid = lambda meta: (B, Hkv, triton.cdiv(C, meta['BLOCK_SIZE_KV']))
     # Block sizes are no longer passed in. CONTEXT and DK go by keyword because the
     # block sizes come before them in the kernel signature.
     backward_kernel[grid](Q,K,V,dO,L,Delta,dK,dV,q_strides_b,q_strides_c,q_strides_h,
@@ -249,13 +259,13 @@ def backward(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor, O:torch.Tensor, 
                           v_strides_b,v_strides_c,v_strides_h,
                           dk_strides_b,dk_strides_c,dk_strides_h,
                           dv_strides_b,dv_strides_c,dv_strides_h,
-                          l_strides_b,l_strides_c,l_strides_h,C,DK=D)
+                          l_strides_b,l_strides_c,l_strides_h,C,DK=D,GROUP=group)
     # dQ: one program per Q block
     grid_dq = lambda meta: (B, H, triton.cdiv(C, meta['BLOCK_SIZE_QO']))
     backward_dq_kernel[grid_dq](Q,K,V,dO,L,Delta,dQ,q_strides_b,q_strides_c,q_strides_h,
                                 k_strides_b,k_strides_c,k_strides_h,
                                 v_strides_b,v_strides_c,v_strides_h,
-                                l_strides_b,l_strides_c,l_strides_h,C,DK=D)
+                                l_strides_b,l_strides_c,l_strides_h,C,DK=D,GROUP=group)
     return dQ, dK, dV
 
 # ---------------------------------------------------------------------------
@@ -306,7 +316,8 @@ _attn_fwd.register_autograd(_backward, setup_context=_setup_context)
 def flash_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
     """Causal attention, a drop-in for F.scaled_dot_product_attention(q, k, v).
 
-    q, k, v: (batch, seq_len, heads, head_dim).
+    q: (batch, seq_len, heads, head_dim). k, v: (batch, seq_len, kv_heads, head_dim), where heads is a multiple
+    of kv_heads: query head h uses K/V head h // (heads // kv_heads) (grouped-query attention).
     Works with autograd, torch.compile, and torch.autocast (e.g. bfloat16).
     """
 
@@ -317,8 +328,10 @@ def flash_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
         dtype = torch.get_autocast_dtype(device_type)
         q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
 
-    if not (q.shape == k.shape == v.shape):
-        raise ValueError(f"q, k, v must have the same shape, got {tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}")
+    if k.shape != v.shape or q.shape[:2] != k.shape[:2] or q.shape[3] != k.shape[3]:
+        raise ValueError(f"q, k, v must have the same shape apart from q's number of heads, got {tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}")
+    if q.shape[2] % k.shape[2] != 0:
+        raise ValueError(f"q's heads must be a multiple of k and v's heads, got {q.shape[2]} and {k.shape[2]}")
     if not (q.dtype == k.dtype == v.dtype):
         raise ValueError(f"q, k, v must have the same dtype, got {q.dtype}, {k.dtype}, {v.dtype}")
     if not q.stride(dim=-1) == 1 or not k.stride(dim=-1) == 1 or not v.stride(dim=-1) == 1:

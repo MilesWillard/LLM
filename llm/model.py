@@ -146,7 +146,6 @@ class MaskedAttention(nn.Module):
         Q = Q.view(B, C, H, dk)
         K = K.view(B, C, Hkv, dk)
         V = V.view(B, C, Hkv, dv)
-        # RoPE before expanding, so it's applied to Hkv heads of K, not H
         Q, K = self.apply_rotary_pos_emb(Q,K,cos,sin)
         if self.use_cache:
             # The cache is (B, Hkv, T, d), the layout the decode matmuls below need
@@ -166,12 +165,7 @@ class MaskedAttention(nn.Module):
                 return QKV @ self.w_o
             # Otherwise this is the prefill: positions 0..C-1, so causal attention over the new K/V
             # below is the same as attending to the cache.
-        if Hkv != H:
-            # GQA: copy each K/V head to the H // Hkv query heads of its group (query head h uses
-            # K/V head h // (H // Hkv)), so the kernel sees ordinary multi-head shapes. In backward,
-            # autograd sums the copies' gradients back into the shared head.
-            K = K.repeat_interleave(H // Hkv, dim=2)
-            V = V.repeat_interleave(H // Hkv, dim=2)
+        # GQA: K and V keep their Hkv heads; the kernels read K/V head h // (H // Hkv) for query head h
         QKV = flash_attention(Q,K,V)
         # (batch, context, heads, dv) -> (batch, context, heads*dv) before the output projection
         QKV = QKV.view(B, C, H * dv)
