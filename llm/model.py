@@ -98,7 +98,7 @@ class MaskedAttention(nn.Module):
         nn.init.normal_(self.w_o, mean=0.0, std=0.02)
         # KV cache for generation (off by default; Transformer.setup_cache turns it on).
         # cache_k / cache_v hold the un-expanded Hkv heads, already rotated. With the cache on, forward()
-        # needs `pos`, the positions of its tokens: arange(C) for the prefill, then one position per token.
+        # without `pos` is the prefill (positions 0..C-1); with `pos`, its tokens attend to the cache.
         self.use_cache = False
         self.cache_k = None
         self.cache_v = None
@@ -137,7 +137,8 @@ class MaskedAttention(nn.Module):
         return q_embed, k_embed
 
     def forward(self,x,cos,sin,pos=None):
-        # pos: positions of these tokens, a long tensor of length C. Only needed with the KV cache on.
+        # pos: with the KV cache on, the positions of these C tokens (consecutive, a long tensor of length C).
+        # None means positions 0..C-1: training, or the prefill when the cache is on.
         B, C, _ = x.shape
         H, Hkv, dk, dv = self.heads, self.kv_heads, self.dk, self.dv
         # One matmul computes every head of Q, K and V
@@ -147,24 +148,29 @@ class MaskedAttention(nn.Module):
         K = K.view(B, C, Hkv, dk)
         V = V.view(B, C, Hkv, dv)
         Q, K = self.apply_rotary_pos_emb(Q,K,cos,sin)
-        if self.use_cache:
-            # The cache is (B, Hkv, T, d), the layout the decode matmuls below need
+        if self.use_cache and pos is None:
+            # Prefill: store K and V, then run causal attention over them below, which is the same as
+            # attending to the cache. The cache is (B, Hkv, T, d), the layout the decode matmuls need.
+            self.cache_k[:, :, :C].copy_(K.transpose(1, 2))
+            self.cache_v[:, :, :C].copy_(V.transpose(1, 2))
+        elif self.use_cache:
+            # Decode (C = 1) or speculative verify (C = K+1): each token attends to the whole cache, with
+            # positions after its own masked out. That's causal among the C new tokens too, and it hides
+            # rejected tokens left over from an earlier verify until they're overwritten, so rolling back
+            # is just passing a smaller pos. Fixed shapes (no [:pos+1] slice) and pos as a tensor, so the
+            # step can be captured in a CUDA graph.
             self.cache_k.index_copy_(2, pos, K.transpose(1, 2))
             self.cache_v.index_copy_(2, pos, V.transpose(1, 2))
-            if C == 1:
-                # Decode: one token attends to the whole cache, with positions after `pos` masked out.
-                # Fixed shapes (no [:pos+1] slice) and pos as a tensor, so the step can be captured in a
-                # CUDA graph. Grouped reshape instead of repeat: (B, Hkv, H/Hkv, 1, dk) against
-                # (B, Hkv, 1, T, dk), so each cached K/V head is read once for its group of query heads.
-                Qg = Q.reshape(B, Hkv, H // Hkv, C, dk)
-                scores = (Qg @ self.cache_k[:, :, None].transpose(-2, -1)) / math.sqrt(dk)
-                future = torch.arange(self.cache_k.shape[2], device=x.device) > pos
-                scores = scores.masked_fill(future, float("-inf"))
-                QKV = torch.softmax(scores, dim=-1) @ self.cache_v[:, :, None]
-                QKV = QKV.reshape(B, H, C, dv).transpose(1, 2).reshape(B, C, -1)
-                return QKV @ self.w_o
-            # Otherwise this is the prefill: positions 0..C-1, so causal attention over the new K/V
-            # below is the same as attending to the cache.
+            # Heads before tokens first: with C > 1, reshaping (B, C, H, dk) directly would mix them up.
+            # Grouped reshape instead of repeat: (B, Hkv, H/Hkv, C, dk) against (B, Hkv, 1, T, dk), so each
+            # cached K/V head is read once for its group of query heads.
+            Qg = Q.transpose(1, 2).reshape(B, Hkv, H // Hkv, C, dk)
+            scores = (Qg @ self.cache_k[:, :, None].transpose(-2, -1)) / math.sqrt(dk)
+            future = torch.arange(self.cache_k.shape[2], device=x.device) > pos[:, None]  # (C, T)
+            scores = scores.masked_fill(future, float("-inf"))
+            QKV = torch.softmax(scores, dim=-1) @ self.cache_v[:, :, None]
+            QKV = QKV.reshape(B, H, C, dv).transpose(1, 2).reshape(B, C, H * dv)
+            return QKV @ self.w_o
         # GQA: K and V keep their Hkv heads; the kernels read K/V head h // (H // Hkv) for query head h
         QKV = flash_attention(Q,K,V)
         # (batch, context, heads, dv) -> (batch, context, heads*dv) before the output projection
@@ -228,8 +234,8 @@ class Transformer(nn.Module):
         self.register_buffer("rope_sin", sin, persistent=False)
 
     def setup_cache(self, batch_size, max_len=None, device=None, dtype=None):
-        """Turn on the KV cache in every layer for generation. forward() then needs `pos`: the prefill
-        is model(prompt, pos=arange(C)), then each new token is model(token, pos=tensor([position]))."""
+        """Turn on the KV cache in every layer for generation. The prefill is model(prompt); after it,
+        model(tokens, pos=positions) runs one or more new tokens at those positions against the cache."""
         p = self.decode.weights
         max_len = max_len or self.max_context
         assert max_len <= self.max_context
@@ -256,12 +262,13 @@ class Transformer(nn.Module):
         x = self.embed(x)
         context = x.shape[1]
         assert context <= self.max_context, f"context {context} > max_context {self.max_context}"
-        # pos (long tensor, length context): absolute positions of these tokens. Needed with the KV cache
-        # on (arange(context) for the prefill, one position per decode step); None means 0..context-1.
+        # pos (long tensor, length context): positions of these tokens, to attend to the KV cache.
+        # None means 0..context-1: training, or the prefill when the cache is on.
         attn = self.blocks[0].attention
         if attn.use_cache:
-            assert pos is not None, "with the KV cache on, pass pos"
-            assert context <= attn.cache_k.shape[2], "prompt longer than the KV cache"
+            assert context <= attn.cache_k.shape[2], "more tokens than the KV cache holds"
+        else:
+            assert pos is None, "pos needs the KV cache: call setup_cache first"
         # Slice to this context, and cast to the dtype Q and K will have: bf16 under autocast, else fp32.
         # The cast is of a (context, head_size) table, once per forward, not of Q and K in every layer.
         qk_dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype

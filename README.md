@@ -16,7 +16,7 @@ A decoder-only transformer written in PyTorch, growing step by step from a basic
 | Initialization | GPT-2 style, with scaled residual projections |
 | Tokenizer | Byte-level BPE (Hugging Face `tokenizers`); the current one is GPT-2's plus chat special tokens |
 | Training | Muon (compiled, on the hidden matrices) + AdamW (embeddings, output, gains), warmup + WSD or cosine schedule, bf16 autocast, `torch.compile`, gradient accumulation, resumable checkpoints, branching from the pre-decay checkpoint or any kept step |
-| Inference | KV cache (stores the un-expanded GQA heads), decode step under `torch.compile` (`reduce-overhead`, eager prefill), temperature and top-p sampling |
+| Inference | KV cache (stores the un-expanded GQA heads), decode step under `torch.compile` (`reduce-overhead`, eager prefill), temperature and top-p sampling; speculative decoding with a small draft model |
 | Cloud | Data building, training, profiling and sampling on Modal GPUs |
 
 ## Results so far
@@ -90,6 +90,7 @@ uv run scripts/pretrain.py new --run-name my_run --dataset pg19 --tokenizer gpt2
 uv run scripts/pretrain.py new --run-name my_mix --dataset fineweb_edu:0.8,pg19:0.2   # a mixture
 uv run scripts/pretrain.py resume runs/my_run
 uv run scripts/sample.py runs/my_run --prompt "It was the best of times"
+uv run scripts/sample.py runs/my_run --draft runs/my_small_run --num-draft 4   # speculative decoding
 ```
 
 On Modal (the data lives on the `llm-data` volume; run `uv run modal setup` once per machine to sign in):
