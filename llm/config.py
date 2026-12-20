@@ -93,6 +93,36 @@ class TrainConfig:
         return parse_mixture(self.dataset)
 
 
+@dataclass
+class SFTConfig:
+    """Supervised fine-tuning (scripts/sft.py). Each batch row is one conversation, right-padded to `context`.
+    The optimizer fields mean the same as in TrainConfig, so train_utils.build_optimizer takes either."""
+    data: str = 'smol_smoltalk'   # SFT dataset in llm/sft_data.py, or a mixture "smol_smoltalk:0.85,forum:0.15"
+    context: int = 1024
+    batch_size: int = 10          # conversations per micro-batch
+    accumulation_steps: int = 10  # micro-batches per optimizer step
+    epochs: float = 2.0           # passes over the mixture's first dataset; the others follow from their weights
+
+    max_lr: float = 1.5e-4        # ~10x below big_d1344's pretraining 1.5e-3
+    warmup_frac: float = .03      # then cosine decay to 0
+    weight_decay: float = .01
+    muon_weight_decay: float = .1
+    adamw_lr_ratio: float = 1.0
+    grad_clip: float = 1.0
+
+    eval_interval: int = 200      # optimizer steps
+    val_rows: int = 500           # validation conversations per dataset, evenly spaced through its split
+
+    seed: int = 70
+
+    def __post_init__(self):
+        parse_mixture(self.data)
+
+    @property
+    def mixture(self):
+        return parse_mixture(self.data)
+
+
 def parse_mixture(spec):
     """"pg19" -> {"pg19": 1.0};  "fineweb_edu:0.8,pg19:0.2" -> {"fineweb_edu": 0.8, "pg19": 0.2}.
     Weights are relative (normalized to sum to 1), so "fineweb_edu:4,pg19:1" is the same mix."""

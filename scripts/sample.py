@@ -6,7 +6,8 @@
   python sample.py runs/BIG --draft runs/SMALL --num-draft 4   # speculative decoding
 
 The model is rebuilt from the config stored in the checkpoint, and the tokenizer
-and context length come from the checkpoint too.
+and context length come from the checkpoint too. A fine-tuned checkpoint (from sft.py) is a chat model:
+the prompt becomes a user turn in the chat template (llm/sft_data.py), and generation stops at <|im_end|>.
 
 With --draft, the small model proposes --num-draft tokens at a time and the big one checks them in a single
 step. The output follows the big model's distribution exactly; the draft only changes the speed. The draft
@@ -23,6 +24,7 @@ from tokenizers import Tokenizer
 from llm import train_utils
 from llm.config import device
 from llm.paths import LLM_PATH
+from llm.sft_data import ChatTemplate
 
 
 def parse_args():
@@ -101,9 +103,10 @@ def compiled_verifier(model):
 
 
 @torch.inference_mode()
-def generate(model, decode, tokens, max_new_tokens, context, temperature, top_p):
+def generate(model, decode, tokens, max_new_tokens, context, temperature, top_p, stop_id=None):
     """Sample with the KV cache: one prefill over the prompt (positions 0..C-1), then one `decode` step
-    per token at its own position."""
+    per token at its own position. Stops after stop_id (e.g. <|im_end|>) if it's given: checking costs a
+    GPU -> CPU sync per token."""
     def prefill(window):
         return model(window)[0, -1, :]
 
@@ -116,7 +119,7 @@ def generate(model, decode, tokens, max_new_tokens, context, temperature, top_p)
         for i in range(max_new_tokens):
             new = next_token(logits, temperature, top_p).view(1, 1)
             tokens = torch.cat((tokens, new), dim=1)
-            if i == max_new_tokens - 1:
+            if i == max_new_tokens - 1 or (stop_id is not None and new.item() == stop_id):
                 break
             if filled == context:
                 # Cache full. RoPE positions are relative to the window start, so sliding the window
@@ -152,14 +155,15 @@ def accept_draft(drafted, q, p):
 
 @torch.inference_mode()
 def generate_speculative(model, decode, verify, draft, draft_decode, tokens, max_new_tokens, context,
-                         temperature, top_p, num_draft, stats=None):
+                         temperature, top_p, num_draft, stats=None, stop_id=None):
     """generate(), but with the draft model proposing K = num_draft tokens per round and the target (`model`)
     checking them in one `verify` step, so a round yields 1 to K+1 tokens. Batch size 1.
 
     Between rounds both caches hold every token except the newest one, which is fed first in the next round.
     Rolling back rejected tokens needs no work: the next round starts at a smaller position, and the cache
     entries after it are masked out until they're overwritten. Once a round no longer fits in the cache,
-    generate() finishes the job. `stats` (a dict) gets the number of rounds and of kept draft tokens."""
+    generate() finishes the job. `stats` (a dict) gets the number of rounds and of kept draft tokens.
+    With stop_id, it stops after the round that produces it and cuts the tokens after it."""
     assert tokens.shape[0] == 1, "speculative decoding works on one sequence at a time"
     K, dev = num_draft, tokens.device
     context = min(context, model.max_context, draft.max_context)
@@ -173,6 +177,8 @@ def generate_speculative(model, decode, verify, draft, draft_decode, tokens, max
             draft(tokens)
             newest = next_token(model(tokens)[0, -1, :], temperature, top_p).view(1, 1)
             tokens = torch.cat((tokens, newest), dim=1)
+            if stop_id is not None and newest.item() == stop_id:
+                return tokens
             while tokens.shape[1] < end and tokens.shape[1] + K <= context:
                 start = tokens.shape[1] - 1  # the newest token's position
                 pos = torch.arange(start, start + K + 1, device=dev)
@@ -192,11 +198,15 @@ def generate_speculative(model, decode, verify, draft, draft_decode, tokens, max
                 tokens = torch.cat((tokens, fed_tokens[:, 1:n + 1], newest), dim=1)
                 stats["rounds"] += 1
                 stats["kept"] += n
+                if stop_id is not None:
+                    hits = (tokens[0, start + 1:] == stop_id).nonzero()  # among this round's new tokens
+                    if len(hits):
+                        return tokens[:, :start + 2 + int(hits[0])]
         finally:
             model.reset_cache(free=False)
             draft.reset_cache(free=False)
     if tokens.shape[1] < end:
-        return generate(model, decode, tokens, end - tokens.shape[1], context, temperature, top_p)
+        return generate(model, decode, tokens, end - tokens.shape[1], context, temperature, top_p, stop_id)
     return tokens[:, :end]  # the last round can overshoot
 
 
@@ -221,8 +231,13 @@ def main():
         draft = train_utils.load_model(draft_ckpt, device)
         draft.eval()
 
-    prompt = args.prompt if args.prompt is not None else input("Enter text: ")
-    prompt_ids = tokenizer.encode(prompt).ids
+    chat = extra.get("sft", False)
+    prompt = args.prompt if args.prompt is not None else input("You: " if chat else "Enter text: ")
+    if chat:
+        template = ChatTemplate(tokenizer)
+        prompt_ids, stop_id = template.prompt([{"role": "user", "content": prompt}]), template.im_end
+    else:
+        prompt_ids, stop_id = tokenizer.encode(prompt).ids, None
     if args.seed is not None:
         torch.manual_seed(args.seed)
 
@@ -234,14 +249,16 @@ def main():
         stats, start = {}, time.time()
         if args.draft is not None:
             out = generate_speculative(model, decode, verify, draft, draft_decode, tokens, args.max_new_tokens,
-                                       context, args.temperature, args.top_p, args.num_draft, stats)
+                                       context, args.temperature, args.top_p, args.num_draft, stats, stop_id)
         else:
-            out = generate(model, decode, tokens, args.max_new_tokens, context, args.temperature, args.top_p)
+            out = generate(model, decode, tokens, args.max_new_tokens, context, args.temperature, args.top_p,
+                           stop_id)
         new_ids = out[0, len(prompt_ids):].tolist()  # waits for the GPU, so the time below is complete
         seconds = time.time() - start
         if args.num_samples > 1:
             print(f"\n===== sample {i + 1} =====")
-        print(prompt + tokenizer.decode(new_ids), flush=True)
+        # decode() drops special tokens, so a chat reply prints without its <|im_end|>
+        print(tokenizer.decode(new_ids) if chat else prompt + tokenizer.decode(new_ids), flush=True)
         line = f"[{len(new_ids)} tokens in {seconds:.2f} s, {len(new_ids) / seconds:.0f} tok/s"
         if stats.get("rounds"):
             line += (f"; kept {stats['kept'] / (stats['rounds'] * args.num_draft):.0%} of draft tokens, "

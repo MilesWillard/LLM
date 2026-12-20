@@ -192,18 +192,20 @@ def restore_training_state(ckpt, optimizer):
 @torch.no_grad()  # no autograd graph: eval never calls backward
 def evaluate(model, inputs, targets, batch_size):
     """Mean per-token cross-entropy over ALL given sequences.
-    Sums token losses and divides by the token count once, so a smaller last batch is weighted correctly."""
+    Sums token losses and divides by the token count once, so a smaller last batch is weighted correctly.
+    Targets of -100 (SFT's unlearned tokens and padding) are skipped and not counted."""
     was_training = model.training
     model.eval()
     total_loss = 0.0
     total_tokens = 0
     for j in range(0, inputs.size(0), batch_size):
         tgt = targets[j:j+batch_size]
-        # The model returns the mean loss over this batch's tokens (computed in the compiled graph);
+        # The model returns the mean loss over this batch's counted tokens (computed in the compiled graph);
         # mean * count = sum, so a smaller last batch is still weighted correctly.
         # Kept on the GPU until the end: one .item() instead of one per batch.
-        total_loss += model(inputs[j:j+batch_size], tgt) * tgt.numel()
-        total_tokens += tgt.numel()
+        n = (tgt != -100).sum()
+        total_loss += model(inputs[j:j+batch_size], tgt) * n
+        total_tokens += n
     if was_training:
         model.train()
     return (total_loss / total_tokens).item()
