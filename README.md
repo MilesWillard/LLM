@@ -17,7 +17,7 @@ A decoder-only transformer written in PyTorch, growing step by step from a basic
 | Tokenizer | Byte-level BPE (Hugging Face `tokenizers`); the current one is GPT-2's plus chat special tokens |
 | Training | Muon (compiled, on the hidden matrices) + AdamW (embeddings, output, gains), warmup + WSD or cosine schedule, bf16 autocast, `torch.compile`, gradient accumulation, resumable checkpoints, branching from the pre-decay checkpoint or any kept step |
 | Fine-tuning | SFT on chat data: chat template with `<|im_start|>`/`<|im_end|>`/role tokens, loss on the assistant's replies only, one conversation per row right-padded to 1024, dataset mixtures, never-trained chat-token rows reset before training |
-| Inference | KV cache (stores the un-expanded GQA heads), decode step under `torch.compile` (`reduce-overhead`, eager prefill), temperature and top-p sampling; speculative decoding with a small draft model |
+| Inference | KV cache (stores the un-expanded GQA heads), decode step under `torch.compile` (`reduce-overhead`, eager prefill), temperature and top-p sampling; speculative decoding with a small draft model; a multi-turn **chat app in the browser** that keeps the KV cache across turns (each new turn is appended in one eager pass, decode stays compiled) |
 | Cloud | Data building, training, profiling and sampling on Modal GPUs |
 
 ## Results so far
@@ -48,6 +48,7 @@ scripts/                 things you run
   pretrain.py            new / resume / branch a pretraining run
   sft.py                 supervised fine-tuning of a pretrained export on chat data
   sample.py              generate text from a checkpoint (chat template + stop at <|im_end|> for SFT models)
+  chat.py, chat.html     multi-turn chat with an SFT model in the browser, one KV cache per conversation
   profile_pretrain.py    speed and memory profile of real training steps
   analyze_sweep.py       plots and scaling-law fits for the sweep results in sweeps/
   data_prep/
@@ -101,6 +102,7 @@ uv run scripts/sample.py runs/my_run --draft runs/my_small_run --num-draft 4   #
 uv run scripts/data_prep/build_sft_dataset.py --dataset smol_smoltalk
 uv run scripts/sft.py runs/big_d1344 --run-name sft_v1                          # SFTConfig fields as flags
 uv run scripts/sample.py runs/sft_v1 --prompt "What causes the seasons?"        # a chat reply
+uv run scripts/chat.py runs/sft_v1                                              # chat in the browser (CUDA)
 ```
 
 On Modal (the data lives on the `llm-data` volume; run `uv run modal setup` once per machine to sign in):
