@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "llm"
 version = "0.1.0"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.14"
 dependencies = [
     "datasets",      # llm/datasets.py (Hugging Face streaming for data prep)
     "matplotlib",    # llm/train_utils.py plots, scripts/analyze_sweep.py
