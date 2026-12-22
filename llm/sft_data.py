@@ -23,6 +23,7 @@ On disk, data/datasets/<name>/sft/<tokenizer>/<split>/:
   info.json     counts, and the special-token ids the files were built with
 """
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
@@ -67,6 +68,16 @@ class SFTSpec:
             assert set(self.splits) == {"train"}, "holdout carves validation out of train: give splits={'train': ...}"
 
 
+def gsm8k_worked_solution(row):
+    """GSM8K: the question, and its worked solution as the reply. The calculator annotations ("<<48/2=24>>") are
+    dropped and the closing "#### 72" becomes "The answer is 72.", so the reply reads as plain text and its last
+    number is the answer (what llm/rl_data.py grades)."""
+    work, _, answer = row["answer"].rpartition("####")
+    work = re.sub(r"<<[^>]*>>", "", work).strip()
+    return [{"role": "user", "content": row["question"]},
+            {"role": "assistant", "content": f"{work}\nThe answer is {answer.strip()}."}]
+
+
 SFT_DATASETS = {
     # ~460k short synthetic conversations, distilled for small models (SmolLM2's SFT mix, minus the long ones)
     "smol_smoltalk": SFTSpec("HuggingFaceTB/smol-smoltalk"),
@@ -75,6 +86,8 @@ SFT_DATASETS = {
     # few times (sft.py prints the epochs of each dataset).
     "forum_4chan": SFTSpec("redue/4chan-10k-shuffled", splits={"train": "train"}, holdout=0.05,
                            to_messages=sharegpt_without_system),
+    # 7.5k grade-school math problems with worked, step-by-step solutions (1.3k in the test split)
+    "gsm8k": SFTSpec("openai/gsm8k", "main", to_messages=gsm8k_worked_solution),
 }
 
 

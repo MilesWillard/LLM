@@ -123,6 +123,43 @@ class SFTConfig:
         return parse_mixture(self.data)
 
 
+@dataclass
+class DAPOConfig:
+    """DAPO reinforcement learning (scripts/dapo.py). A step samples `group_size` replies to each of many
+    problems, keeps `prompts_per_step` groups whose replies weren't all right or all wrong (dynamic sampling),
+    and makes `updates_per_step` optimizer steps on them. The optimizer fields mean the same as in SFTConfig."""
+    data: str = 'gsm8k'           # RL dataset in llm/rl_data.py
+    group_size: int = 16          # replies per problem (G); advantages are rewards normalized within the group
+    prompts_per_step: int = 32    # kept groups per step: 512 replies at G = 16
+    prompts_per_rollout: int = 4  # problems with equally long prompts decoded together: batch 64 at G = 16
+    max_sample_factor: float = 4.0  # dynamic sampling gives up after this many * prompts_per_step groups
+    updates_per_step: int = 4     # optimizer steps per batch of rollouts (mini-batches of 128 replies)
+    micro_batch: int = 8          # replies per forward/backward
+    steps: int = 150              # rollout steps
+
+    max_new_tokens: int = 512     # longest reply (L_max)
+    overlong_buffer: int = 128    # replies longer than max_new_tokens - this get a penalty growing linearly to -1
+    temperature: float = 1.0
+    clip_low: float = 0.2         # ratio clipped to [1 - clip_low, 1 + clip_high]: clip-higher
+    clip_high: float = 0.28
+
+    max_lr: float = 2e-6          # constant after warmup
+    warmup_steps: int = 5         # rollout steps
+    weight_decay: float = 0.0
+    muon_weight_decay: float = 0.0
+    adamw_lr_ratio: float = 1.0
+    grad_clip: float = 1.0
+
+    eval_interval: int = 10       # rollout steps
+    eval_prompts: int = 256       # fixed test problems (whole packs of prompts_per_rollout), group_size samples each
+    seed: int = 70
+
+    def __post_init__(self):
+        assert self.prompts_per_step * self.group_size % (self.updates_per_step * self.micro_batch) == 0, \
+            "replies per step must split evenly into updates_per_step mini-batches of whole micro-batches"
+        assert 0 < self.overlong_buffer < self.max_new_tokens
+
+
 def parse_mixture(spec):
     """"pg19" -> {"pg19": 1.0};  "fineweb_edu:0.8,pg19:0.2" -> {"fineweb_edu": 0.8, "pg19": 0.2}.
     Weights are relative (normalized to sum to 1), so "fineweb_edu:4,pg19:1" is the same mix."""

@@ -7,7 +7,7 @@ A decoder-only transformer written in PyTorch, growing step by step from a basic
 | Component | Implementation |
 |---|---|
 | Architecture | Decoder-only transformer, pre-norm residual blocks |
-| Attention | Causal self-attention with **grouped-query attention** (GQA: each K/V head shared by a group of query heads) and a **Triton FlashAttention kernel** (`llm/flash_attention.py`) |
+| Attention | Causal self-attention with **grouped-query attention** (GQA: each K/V head shared by a group of query heads) and a **Triton FlashAttention kernel** (`llm/flash_attention.py`) that handles the K/V head groups itself, without copying K/V |
 | Normalization | RMSNorm with a **hand-written backward pass** |
 | Embedding | Lookup with a **hand-written backward pass** (scatter-add of gradients) |
 | Feed-forward | Gated (ReGLU-style): softplus gate × linear projection, then down projection |
@@ -28,6 +28,7 @@ A decoder-only transformer written in PyTorch, growing step by step from a basic
 | 162M `gpt2_small` | PG-19, 3.07B tokens | 3.097 |
 | 153M GQA + Muon (`muon_v2`) | PG-19 (GPT-2 tokenizer), 1.54B tokens | 2.896 |
 | 540M `gqa_d1344` (`big_d1344`) | FineWeb-Edu 90% + PG-19 10%, 13.6B tokens | **2.702** |
+| 540M `sft_v1` (SFT of `big_d1344`) | smol-smoltalk + forum chat, loss on assistant replies only | 1.205 |
 
 Losses on different datasets and tokenizers aren't comparable. Run details are in the project notes.
 
@@ -57,7 +58,7 @@ scripts/                 things you run
     tokenize_dataset.py  text/ -> data/datasets/<ds>/tokens/<tokenizer>/
     build_dataset.py     Hugging Face -> tokens directly, no text (FineWeb-Edu)
     build_sft_dataset.py Hugging Face chat dataset -> data/datasets/<ds>/sft/<tokenizer>/ (tokens, learn flags)
-cloud/                   the same jobs on Modal (modal_data, modal_train, modal_profile, modal_sample),
+cloud/                   (not kept in git) the same jobs on Modal (modal_data, modal_train, modal_profile, modal_sample),
                          plus modal_sweep: hyperparameter / scaling-law sweeps of many runs in parallel,
                          modal_decode_bench: sampling speed and correctness,
                          modal_position_loss: validation loss at each position in the context window, and
@@ -86,7 +87,7 @@ dataset next to the weighted average.
 ## Running it
 
 ```bash
-uv sync                            # creates .venv, installs everything in uv.lock, and `llm` in editable mode
+uv sync                            # needs Python 3.11–3.13 (torch doesn't support 3.14 yet); creates .venv, installs everything in uv.lock, and `llm` in editable mode
 
 uv run scripts/data_prep/tokenizer_download.py
 uv run scripts/data_prep/build_dataset.py --dataset pg19 --tokenizer gpt2

@@ -162,14 +162,16 @@ class MaskedAttention(nn.Module):
             self.cache_k.index_copy_(2, pos, K.transpose(1, 2))
             self.cache_v.index_copy_(2, pos, V.transpose(1, 2))
             # Heads before tokens first: with C > 1, reshaping (B, C, H, dk) directly would mix them up.
-            # Grouped reshape instead of repeat: (B, Hkv, H/Hkv, C, dk) against (B, Hkv, 1, T, dk), so each
-            # cached K/V head is read once for its group of query heads.
-            Qg = Q.transpose(1, 2).reshape(B, Hkv, H // Hkv, C, dk)
-            scores = (Qg @ self.cache_k[:, :, None].transpose(-2, -1)) / math.sqrt(dk)
+            # Each group's g = H/Hkv query heads are folded into the rows: (B, Hkv, g*C, dk) against the cache
+            # as it is, (B, Hkv, T, dk), a plain batched matmul. (Broadcasting the cache to (B, Hkv, g, T, dk)
+            # instead makes matmul copy the whole cache g times per layer per step: 6x slower at batch 64.)
+            g = H // Hkv
+            Qf = Q.transpose(1, 2).reshape(B, Hkv, g * C, dk)
+            scores = (Qf @ self.cache_k.transpose(-2, -1)) / math.sqrt(dk)  # (B, Hkv, g*C, T)
             future = torch.arange(self.cache_k.shape[2], device=x.device) > pos[:, None]  # (C, T)
-            scores = scores.masked_fill(future, float("-inf"))
-            QKV = torch.softmax(scores, dim=-1) @ self.cache_v[:, :, None]
-            QKV = QKV.reshape(B, H, C, dv).transpose(1, 2).reshape(B, C, H * dv)
+            scores = scores.view(B, Hkv, g, C, -1).masked_fill(future, float("-inf")).view(B, Hkv, g * C, -1)
+            QKV = torch.softmax(scores, dim=-1) @ self.cache_v  # (B, Hkv, g*C, dv)
+            QKV = QKV.view(B, H, C, dv).transpose(1, 2).reshape(B, C, H * dv)
             return QKV @ self.w_o
         # GQA: K and V keep their Hkv heads; the kernels read K/V head h // (H // Hkv) for query head h
         QKV = flash_attention(Q,K,V)
