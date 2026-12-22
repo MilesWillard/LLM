@@ -149,6 +149,9 @@ class MaskedAttention(nn.Module):
         K = K.view(B, C, Hkv, dk)
         V = V.view(B, C, Hkv, dv)
         Q, K = self.apply_rotary_pos_emb(Q,K,cos,sin)
+        if self.use_cache:
+            # Attention with the cache runs in the cache's dtype (bf16 by default), whatever the weights are
+            Q, K, V = (t.to(self.cache_k.dtype) for t in (Q, K, V))
         if self.use_cache and pos is None:
             # Prefill: store K and V, then run causal attention over them below, which is the same as
             # attending to the cache. The cache is (B, Hkv, T, d), the layout the cached kernels read.
@@ -165,13 +168,15 @@ class MaskedAttention(nn.Module):
             if C <= MAX_QUERIES:
                 QKV = flash_decode(Q,self.cache_k,self.cache_v,pos)  # parallel over the cached tokens
             else:
-                QKV = flash_attention_cached(Q,self.cache_k,self.cache_v,pos[:1])  # parallel over the new tokens
+                QKV = flash_attention_cached(Q,self.cache_k,self.cache_v,pos)  # parallel over the new tokens
             QKV = QKV.view(B, C, H * dv)
-            return QKV @ self.w_o
+            return QKV.to(x.dtype) @ self.w_o
         # GQA: K and V keep their Hkv heads; the kernels read K/V head h // (H // Hkv) for query head h
         QKV = flash_attention(Q,K,V)
         # (batch, context, heads, dv) -> (batch, context, heads*dv) before the output projection
         QKV = QKV.view(B, C, H * dv)
+        if self.use_cache:
+            QKV = QKV.to(x.dtype)
         return QKV @ self.w_o
     
 class FeedForward(nn.Module):
@@ -232,12 +237,13 @@ class Transformer(nn.Module):
 
     def setup_cache(self, batch_size, max_len=None, device=None, dtype=None):
         """Turn on the KV cache in every layer for generation. The prefill is model(prompt); after it,
-        model(tokens, pos=positions) runs one or more new tokens at those positions against the cache."""
+        model(tokens, pos=positions) runs one or more new tokens at those positions against the cache.
+        The cache is bf16 by default, even with fp32 weights: half the memory, and faster attention."""
         p = self.decode.weights
         max_len = max_len or self.max_context
         assert max_len <= self.max_context
         for block in self.blocks:
-            block.attention.setup_cache(batch_size, max_len, device or p.device, dtype or p.dtype)
+            block.attention.setup_cache(batch_size, max_len, device or p.device, dtype or torch.bfloat16)
 
     def reset_cache(self, free=True):
         for block in self.blocks:

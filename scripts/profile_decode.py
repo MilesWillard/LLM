@@ -42,7 +42,7 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("checkpoint", type=Path, help="a .pt file, or a run folder (uses its final.pt)")
     p.add_argument("--out", type=Path, required=True, help="output prefix: files are written as <out>_*.txt etc.")
-    p.add_argument("--dtype", choices=("fp32", "bf16"), default="fp32", help="fp32 is what sample.py uses")
+    p.add_argument("--dtype", choices=("fp32", "bf16"), default="fp32", help="of the weights; fp32 is what sample.py uses. The KV cache is bf16 either way")
     p.add_argument("--steps", type=int, default=400, help="timed decode steps per repeat")
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument("--profile-steps", type=int, default=20, help="decode steps under torch.profiler")
@@ -68,7 +68,7 @@ def start_decoding(model, batch, context):
     model.setup_cache(batch, max_len=context)
     decode = compiled_decoder(model)
     ids = torch.randint(0, 50_000, (batch, PROMPT), device=device)
-    model(ids, pos=torch.arange(PROMPT, device=device))  # like chat.py's append: no Triton autotuning involved
+    model(ids, pos=torch.arange(PROMPT, device=device))  # like chat.py's append
     pos = torch.zeros(1, dtype=torch.long, device=device)
     # Its own tensor, not a slice of ids: a slice keeps the longer tensor's strides, which torch.compile guards
     # on, so the first sampled token would compile the step again in the middle of the measurements.

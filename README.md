@@ -17,7 +17,7 @@ A decoder-only transformer written in PyTorch, growing step by step from a basic
 | Tokenizer | Byte-level BPE (Hugging Face `tokenizers`); the current one is GPT-2's plus chat special tokens |
 | Training | Muon (compiled, on the hidden matrices) + AdamW (embeddings, output, gains), warmup + WSD or cosine schedule, bf16 autocast, `torch.compile`, gradient accumulation, resumable checkpoints, branching from the pre-decay checkpoint or any kept step |
 | Fine-tuning | SFT on chat data: chat template with `<|im_start|>`/`<|im_end|>`/role tokens, loss on the assistant's replies only, one conversation per row right-padded to 1024, dataset mixtures, never-trained chat-token rows reset before training |
-| Inference | KV cache (stores the un-expanded GQA heads), decode step under `torch.compile` (`reduce-overhead`, eager prefill), temperature and top-p sampling; speculative decoding with a small draft model; a multi-turn **chat app in the browser** that keeps the KV cache across turns (each new turn is appended in one eager pass, decode stays compiled) |
+| Inference | KV cache (bf16, stores the un-expanded GQA heads), decode step under `torch.compile` (`reduce-overhead`, eager prefill), temperature and top-p sampling; speculative decoding with a small draft model; a multi-turn **chat app in the browser** that keeps the KV cache across turns (each new turn is appended in one eager pass, decode stays compiled) |
 | Cloud | Data building, training, profiling and sampling on Modal GPUs |
 
 ## Results so far

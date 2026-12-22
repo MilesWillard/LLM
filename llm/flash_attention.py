@@ -381,14 +381,14 @@ def flash_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
     return out
 
 
-def flash_attention_cached(q: Tensor, k: Tensor, v: Tensor, start: Tensor) -> Tensor:
-    """Causal attention from several new tokens to a KV cache: query i is at position start + i and attends to cached
-    positions 0..start + i (the new tokens' own K and V must already be in the cache). For one token, use
+def flash_attention_cached(q: Tensor, k: Tensor, v: Tensor, pos: Tensor) -> Tensor:
+    """Causal attention from several new tokens to a KV cache: query i attends to cached positions
+    0..pos[i] (the new tokens' own K and V must already be in the cache). For one token, use
     flash_decode: with few queries there's little to run in parallel here, so this is slow on long contexts.
 
     q: (batch, new_tokens, heads, head_dim). k, v: the whole cache, (batch, kv_heads, cache_len, head_dim), where
-    heads is a multiple of kv_heads. start: an integer tensor with one element, on the GPU. start + new_tokens must be
-    at most cache_len (not checked, since that would make the CPU wait for the GPU). Returns the same shape as q.
+    heads is a multiple of kv_heads. pos: the new tokens' positions, an integer tensor on the GPU. They must be consecutive
+    and less than cache_len (not checked, since that would make the CPU wait for the GPU). Returns the same shape as q.
     Works with torch.compile, including mode="reduce-overhead". No autograd.
     """
     if k.shape != v.shape or q.shape[0] != k.shape[0] or q.shape[3] != k.shape[3]:
@@ -399,11 +399,11 @@ def flash_attention_cached(q: Tensor, k: Tensor, v: Tensor, start: Tensor) -> Te
         raise ValueError(f"q's heads must be a multiple of k and v's heads, got {q.shape[2]} and {k.shape[1]}")
     if not (q.dtype == k.dtype == v.dtype):
         raise ValueError(f"q, k, v must have the same dtype, got {q.dtype}, {k.dtype}, {v.dtype}")
-    if start.numel() != 1 or start.is_floating_point():
-        raise ValueError(f"start must be an integer tensor with one element, got {start.dtype} {tuple(start.shape)}")
+    if pos.shape != (q.shape[1],) or pos.is_floating_point():
+        raise ValueError(f"pos must be an integer tensor with one position per new token ({q.shape[1]}), got {pos.dtype} {tuple(pos.shape)}")
     if not q.stride(dim=-1) == 1 or not k.stride(dim=-1) == 1 or not v.stride(dim=-1) == 1:
         raise ValueError(f"q, k, v must be contiguous in the last dimension (head_dim), got strides {q.stride()}, {k.stride()}, {v.stride()}")
     head_dim = q.shape[-1]
     if head_dim < 16 or head_dim & (head_dim - 1):
         raise ValueError(f"head_dim must be a power of 2 and at least 16, got {head_dim}")
-    return _attn_cached(q, k, v, start)
+    return _attn_cached(q, k, v, pos[:1])  # the kernel only needs the first position
