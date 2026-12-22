@@ -51,6 +51,7 @@ scripts/                 things you run
   sample.py              generate text from a checkpoint (chat template + stop at <|im_end|> for SFT models)
   chat.py, chat.html     multi-turn chat with an SFT model in the browser, one KV cache per conversation
   profile_pretrain.py    speed and memory profile of real training steps
+  profile_decode.py      speed and memory profile of the decode step alone (no prefill or compile; CUDA)
   analyze_sweep.py       plots and scaling-law fits for the sweep results in sweeps/
   data_prep/
     text_download.py     Hugging Face dataset -> data/datasets/<ds>/text/   (small datasets, reading)
@@ -61,6 +62,7 @@ scripts/                 things you run
 cloud/                   (not kept in git) the same jobs on Modal (modal_data, modal_train, modal_profile, modal_sample),
                          plus modal_sweep: hyperparameter / scaling-law sweeps of many runs in parallel,
                          modal_decode_bench: sampling speed and correctness,
+                         modal_profile_decode: profile_decode.py on Modal,
                          modal_position_loss: validation loss at each position in the context window, and
                          modal_sft: SFT data builds and fine-tuning runs
 scratch/                 experiments, not kept in git
@@ -104,6 +106,7 @@ uv run scripts/data_prep/build_sft_dataset.py --dataset smol_smoltalk
 uv run scripts/sft.py runs/big_d1344 --run-name sft_v1                          # SFTConfig fields as flags
 uv run scripts/sample.py runs/sft_v1 --prompt "What causes the seasons?"        # a chat reply
 uv run scripts/chat.py runs/sft_v1                                              # chat in the browser (CUDA)
+uv run scripts/profile_decode.py runs/sft_v1 --out profiles/my_decode/fp32      # decode speed and memory (CUDA)
 ```
 
 On Modal (the data lives on the `llm-data` volume; run `uv run modal setup` once per machine to sign in):
