@@ -35,6 +35,7 @@ from tokenizers import Tokenizer
 
 from llm import train_utils
 from llm.config import device
+from llm.flash_decode import MAX_QUERIES
 from llm.paths import LLM_PATH
 from llm.sft_data import ChatTemplate, SPECIAL
 from sample import compiled_decoder, next_token
@@ -84,8 +85,8 @@ class Conversation:
         self.full = False
 
     def warm_up(self):
-        """Compile the decode step now, so the first reply doesn't wait for it."""
-        self.append([self.template.eot])
+        """Autotune the attention kernels and compile the decode step now, so the first reply doesn't wait for it."""
+        self.append([self.template.eot] * (MAX_QUERIES + 1))  # enough tokens to use the same kernel as a long user turn
         for _ in range(3):  # the first calls compile and record the CUDA graph
             self.pos.fill_(self.filled)
             self.decode(torch.tensor([[self.template.eot]], device=device), self.pos)

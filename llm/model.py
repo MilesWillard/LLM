@@ -1,7 +1,8 @@
 import math
 import torch
 from torch import nn
-from .flash_attention import flash_attention
+from .flash_attention import flash_attention, flash_attention_cached
+from .flash_decode import flash_decode, MAX_QUERIES
 from .config import ModelConfig
 
 class RMSNorm(torch.autograd.Function):
@@ -150,28 +151,22 @@ class MaskedAttention(nn.Module):
         Q, K = self.apply_rotary_pos_emb(Q,K,cos,sin)
         if self.use_cache and pos is None:
             # Prefill: store K and V, then run causal attention over them below, which is the same as
-            # attending to the cache. The cache is (B, Hkv, T, d), the layout the decode matmuls need.
+            # attending to the cache. The cache is (B, Hkv, T, d), the layout the cached kernels read.
             self.cache_k[:, :, :C].copy_(K.transpose(1, 2))
             self.cache_v[:, :, :C].copy_(V.transpose(1, 2))
         elif self.use_cache:
-            # Decode (C = 1) or speculative verify (C = K+1): each token attends to the whole cache, with
+            # Decode (C = 1), a chat turn or a speculative verify (C > 1): each token attends to the whole cache, with
             # positions after its own masked out. That's causal among the C new tokens too, and it hides
             # rejected tokens left over from an earlier verify until they're overwritten, so rolling back
             # is just passing a smaller pos. Fixed shapes (no [:pos+1] slice) and pos as a tensor, so the
             # step can be captured in a CUDA graph.
             self.cache_k.index_copy_(2, pos, K.transpose(1, 2))
             self.cache_v.index_copy_(2, pos, V.transpose(1, 2))
-            # Heads before tokens first: with C > 1, reshaping (B, C, H, dk) directly would mix them up.
-            # Each group's g = H/Hkv query heads are folded into the rows: (B, Hkv, g*C, dk) against the cache
-            # as it is, (B, Hkv, T, dk), a plain batched matmul. (Broadcasting the cache to (B, Hkv, g, T, dk)
-            # instead makes matmul copy the whole cache g times per layer per step: 6x slower at batch 64.)
-            g = H // Hkv
-            Qf = Q.transpose(1, 2).reshape(B, Hkv, g * C, dk)
-            scores = (Qf @ self.cache_k.transpose(-2, -1)) / math.sqrt(dk)  # (B, Hkv, g*C, T)
-            future = torch.arange(self.cache_k.shape[2], device=x.device) > pos[:, None]  # (C, T)
-            scores = scores.view(B, Hkv, g, C, -1).masked_fill(future, float("-inf")).view(B, Hkv, g * C, -1)
-            QKV = torch.softmax(scores, dim=-1) @ self.cache_v  # (B, Hkv, g*C, dv)
-            QKV = QKV.view(B, H, C, dv).transpose(1, 2).reshape(B, C, H * dv)
+            if C <= MAX_QUERIES:
+                QKV = flash_decode(Q,self.cache_k,self.cache_v,pos)  # parallel over the cached tokens
+            else:
+                QKV = flash_attention_cached(Q,self.cache_k,self.cache_v,pos[:1])  # parallel over the new tokens
+            QKV = QKV.view(B, C, H * dv)
             return QKV @ self.w_o
         # GQA: K and V keep their Hkv heads; the kernels read K/V head h // (H // Hkv) for query head h
         QKV = flash_attention(Q,K,V)
