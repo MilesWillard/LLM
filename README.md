@@ -40,7 +40,7 @@ llm/                     the library: imported, never run directly
   config.py              ModelConfig + PRESETS, TrainConfig, device/dtype
   model.py               the transformer and its custom autograd Functions
   flash_attention.py     Triton FlashAttention, and flash_attention_cached: several new tokens against the KV cache
-  flash_decode.py        Triton FlashDecoding: up to 8 new tokens against the KV cache (decoding, speculative verify), for long contexts
+  flash_decode.py        Triton FlashDecoding: up to 8 new tokens against the KV cache (decoding, speculative verify, RL rollouts with one position per row)
   datasets.py            the dataset registry: Hugging Face source, splits, held-out val/test
   shards.py              writing token shards + done/ records of what's been built
   data.py                token shards -> batches (one dataset or a mixture), evaluation windows, dataset stats

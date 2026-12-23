@@ -20,7 +20,6 @@ Datasets:
 import json
 import random
 import re
-from collections import defaultdict
 
 from .paths import DATA_PATH
 
@@ -136,44 +135,16 @@ class RLSplit:
         return len(self.prompts)
 
 
-class PackSampler:
-    """Packs of `k` problems whose prompts have the same number of tokens, in a shuffled order that's redrawn
-    after each pass. Same-length prompts can share one batch of rollouts: the whole batch is at the same
-    position at every decode step, which is what the KV cache's decode step needs. Problems left over in
-    a length with fewer than k of them sit out that pass."""
+class ProblemSampler:
+    """Problem indices in a shuffled order that's redrawn after each pass over the split."""
 
-    def __init__(self, split: RLSplit, k, seed):
-        self.split, self.k = split, k
+    def __init__(self, split: RLSplit, seed):
+        self.n = len(split)
         self.rng = random.Random(seed)
-        self.by_length = defaultdict(list)
-        for i, p in enumerate(split.prompts):
-            self.by_length[len(p)].append(i)
-        self.packs, self.cursor, self.passes = [], 0, 0
-        self.usable = sum(len(v) // k * k for v in self.by_length.values())
-        assert self.usable, f"no {k} prompts of {split.name} share a length: lower prompts_per_rollout"
+        self.order = []
 
-    def _reshuffle(self):
-        self.packs = []
-        for idx in self.by_length.values():
-            idx = idx[:]
-            self.rng.shuffle(idx)
-            self.packs += [idx[j:j + self.k] for j in range(0, len(idx) - self.k + 1, self.k)]
-        self.rng.shuffle(self.packs)
-        self.cursor = 0
-
-    def fixed_packs(self, n):
-        """n packs from one shuffle, for a fixed eval set. Doesn't move the training order."""
-        packs, cursor = self.packs, self.cursor
-        self._reshuffle()
-        out = self.packs[:n]
-        self.packs, self.cursor = packs, cursor
+    def next(self, k):
+        while len(self.order) < k:
+            self.order += self.rng.sample(range(self.n), self.n)
+        out, self.order = self.order[:k], self.order[k:]
         return out
-
-    def next(self):
-        if self.cursor == len(self.packs):
-            if self.packs:
-                self.passes += 1
-            self._reshuffle()
-        pack = self.packs[self.cursor]
-        self.cursor += 1
-        return pack

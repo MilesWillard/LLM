@@ -6,10 +6,10 @@
   python dapo.py runs/sft_v1 --baseline 128 --data gsm8k,arith1,arith3   # pass rates only, no training
 
 Each step:
- 1. Rollouts. Problems come in packs of prompts_per_rollout whose prompts have the same token length, and each
-    gets group_size replies sampled at `temperature`. The pack's prompts are prefilled once into the KV cache and
-    all its replies decode together, one compiled step per token (sample.py's compiled_decoder), since every row
-    is at the same position. Replies stop at <|im_end|> or max_new_tokens.
+ 1. Rollouts (class Rollouts). Each problem gets group_size replies sampled at `temperature`, from a bf16 copy of
+    the model that's refreshed after every update. rollout_batch replies decode together, one compiled step per
+    token (sample.py's compiled_decoder). Every row has its own position in the KV cache, so when a reply ends at
+    <|im_end|> or max_new_tokens, its row goes straight to the next one.
  2. Rewards (llm/rl_data.py): +1 if the reply's last number is the answer, -1 if not, and -1 if the reply never
     finished. Overlong shaping: a reply longer than max_new_tokens - overlong_buffer loses up to 1 more, linearly,
     reaching -1 at max_new_tokens.
@@ -32,6 +32,7 @@ eval), latest.pt (an export at every eval, removed at the end), final.pt (a chat
 dapo.png, DONE.
 """
 import argparse
+import copy
 import json
 import sys
 import time
@@ -50,12 +51,15 @@ from sample import compiled_decoder, next_token  # noqa: E402
 from llm import train_utils  # noqa: E402
 from llm.config import DAPOConfig, device, dt, use_bf16  # noqa: E402
 from llm.paths import LLM_PATH, RUNS_PATH  # noqa: E402
-from llm.rl_data import PackSampler, RLSplit, is_correct  # noqa: E402
+from llm.rl_data import ProblemSampler, RLSplit, is_correct  # noqa: E402
 from llm.sft_data import IGNORE, ChatTemplate  # noqa: E402
 from llm.train_utils import CSVLogger  # noqa: E402
 
 EVAL_SAMPLES = 4      # eval problems whose first reply goes to eval_samples.jsonl
-STOP_CHECK_EVERY = 16  # decode steps between checks that every reply has finished (each check is a GPU sync)
+REFILL_EVERY = 8      # decode steps between checks for finished replies (each check is a GPU sync)
+TAIL_BATCH = 128      # once no more than this many replies are left, they move to a batch of this size
+PREFILL_BATCH = 32    # prompts per prefill
+MAX_PROBLEMS = 256    # problems per Rollouts.sample call in eval and baseline (their prompts' K/V stay on the GPU)
 
 
 def parse_args():
@@ -83,35 +87,118 @@ def parse_args():
 
 # ------------------------------------------------------------------------------------------ rollouts
 
-@torch.inference_mode()
-def rollout(model, decode, prompts, cfg, ctx):
-    """group_size replies to each of `prompts` (token lists of one length), decoded as one batch.
-    Returns, on the CPU: replies (B, max_new_tokens) with rows i*G..(i+1)*G-1 for prompt i, each reply's
-    length (through its <|im_end|>, or max_new_tokens), and whether it finished."""
-    G, n_new, context = cfg.group_size, cfg.max_new_tokens, ctx.context
-    x = torch.tensor(prompts, device=device).repeat_interleave(G, dim=0)
-    B, P = x.shape
-    assert P + n_new <= context
-    model.setup_cache(B, max_len=context)  # one shape for every pack: the compiled step doesn't recompile
-    pos = torch.zeros(1, dtype=torch.long, device=device)
-    replies = torch.full((B, n_new), ctx.pad_id, device=device)
-    lengths = torch.full((B,), n_new, device=device)
-    done = torch.zeros(B, dtype=torch.bool, device=device)
-    try:
-        logits = model(x)[:, -1, :]  # eager prefill, as in sample.generate
-        for i in range(n_new):
-            new = next_token(logits, cfg.temperature, None)  # (B, 1)
-            replies[:, i] = new[:, 0]
-            hit = (new[:, 0] == ctx.im_end) & ~done
-            lengths.masked_fill_(hit, i + 1)
-            done |= hit
-            if i == n_new - 1 or ((i + 1) % STOP_CHECK_EVERY == 0 and bool(done.all())):
-                break
-            pos.fill_(P + i)  # the token just sampled sits at position P + i
-            logits = decode(new, pos)
-    finally:
-        model.reset_cache(free=False)
-    return replies.cpu(), lengths.cpu(), done.cpu()
+class Rollouts:
+    """Samples replies from a copy of the model in bf16 (if the GPU trains in bf16), which has its own KV cache and
+    compiled decode step. Call sync() after every update of the model.
+
+    Rows are reused: `batch` replies decode at once, and a row whose reply has ended gets the next one, so rows don't
+    sit idle until the longest reply is done. At the end, when at most TAIL_BATCH replies are left, they move to a
+    smaller batch with its own cache. The two batch shapes compile once each, and cache_len must stay the same for the
+    whole run: a new cache would be allocated under the captured CUDA graph."""
+
+    def __init__(self, model, cache_len, cfg, ctx, compile=True):
+        self.source, self.cache_len, self.cfg, self.ctx = model, cache_len, cfg, ctx
+        self.main = copy.deepcopy(model).to(torch.bfloat16 if use_bf16 else dt).requires_grad_(False)
+        # The same weights (shared, not copied), with a cache of its own
+        self.tail = copy.deepcopy(self.main, {id(t): t for t in [*self.main.parameters(), *self.main.buffers()]})
+
+        def decoder(m):
+            return compiled_decoder(m) if compile else lambda tokens, pos: m(tokens, pos=pos)[:, -1, :]
+        self.decode_main, self.decode_tail = decoder(self.main), decoder(self.tail)
+
+    @torch.no_grad()
+    def sync(self):
+        """Copy the model's current weights in. In place, so the CUDA graphs see them."""
+        torch._foreach_copy_(list(self.main.parameters()), list(self.source.parameters()))
+
+    def prefill(self, prompts):
+        """One pass over each prompt, padded on the right (attention is causal, so the padding changes nothing before
+        it). Returns every layer's K and V, the logits after each prompt, and the prompt lengths."""
+        n, width = len(prompts), max(map(len, prompts))
+        x = torch.tensor([p + [self.ctx.pad_id] * (width - len(p)) for p in prompts], device=device)
+        lengths = torch.tensor([len(p) for p in prompts], device=device)
+        attns = [block.attention for block in self.main.blocks]
+        caches = [(a.cache_k, a.cache_v) for a in attns]
+        saved = [tuple(c.new_empty((n, c.shape[1], width, c.shape[3])) for c in kv) for kv in caches]
+        logits = []
+        try:
+            for j in range(0, n, PREFILL_BATCH):
+                part = slice(j, j + PREFILL_BATCH)
+                for a, (k, v) in zip(attns, saved):
+                    a.cache_k, a.cache_v = k[part], v[part]  # the prefill writes here instead of the real cache
+                out = self.main(x[part])
+                logits.append(out[torch.arange(len(out), device=device), lengths[part] - 1])
+        finally:
+            for a, (k, v) in zip(attns, caches):
+                a.cache_k, a.cache_v = k, v
+        return saved, torch.cat(logits), lengths
+
+    @torch.inference_mode()
+    def sample(self, prompts):
+        """group_size replies to each of `prompts` (token lists of any lengths). Returns, on the CPU: replies
+        (N, max_new_tokens) with rows i*G..(i+1)*G-1 for prompt i, each reply's length (through its <|im_end|>, or
+        max_new_tokens), and whether it finished."""
+        cfg, G, n_new, B = self.cfg, self.cfg.group_size, self.cfg.max_new_tokens, self.cfg.rollout_batch
+        N = len(prompts) * G
+        assert max(map(len, prompts)) + n_new <= self.cache_len
+        # Row N of these collects what idle rows write
+        replies = torch.full((N + 1, n_new), self.ctx.pad_id, device=device)
+        lengths = torch.full((N + 1,), n_new, device=device)
+        done = torch.zeros(N + 1, dtype=torch.bool, device=device)
+        # What each row of the batch is doing:
+        reply = torch.full((B,), N, device=device)               # the reply it's writing (N: none, it's idle)
+        t = torch.zeros(B, dtype=torch.long, device=device)      # its newest token's index in the reply
+        pos = torch.zeros((B, 1), dtype=torch.long, device=device)  # that token's position in the cache
+        new = torch.zeros((B, 1), dtype=torch.long, device=device)  # that token
+        decode, in_tail, started = self.decode_main, False, 0
+
+        def record(rows=slice(None)):
+            """Store these rows' newest tokens, and free the rows whose reply just ended."""
+            r, i, token = reply[rows], t[rows], new[rows, 0]
+            replies[r, i] = token
+            stop = token == self.ctx.im_end
+            end = stop | (i == n_new - 1)
+            lengths[torch.where(end, r, N)] = torch.where(end, i + 1, n_new)
+            done[torch.where(stop, r, N)] = True
+            reply[rows] = torch.where(end, N, r)
+            pos[rows] = pos[rows].masked_fill(end[:, None], 0)  # an idle row attends to few tokens
+
+        self.main.setup_cache(B, max_len=self.cache_len)
+        try:
+            saved, prompt_logits, prompt_lengths = self.prefill(prompts)
+            width = saved[0][0].shape[2]
+            while True:
+                idle = (reply == N).nonzero()[:, 0]  # the GPU -> CPU sync
+                if started < N and len(idle):
+                    rows = idle[:N - started]
+                    r = torch.arange(started, started + len(rows), device=device)
+                    started += len(rows)
+                    p = r // G
+                    for block, (k, v) in zip(self.main.blocks, saved):
+                        block.attention.cache_k[rows, :, :width] = k[p]
+                        block.attention.cache_v[rows, :, :width] = v[p]
+                    reply[rows], t[rows], pos[rows] = r, 0, prompt_lengths[p][:, None]
+                    new[rows] = next_token(prompt_logits[p], cfg.temperature, None)
+                    record(rows)
+                elif len(idle) == B:
+                    break
+                elif not in_tail and len(reply) - len(idle) <= TAIL_BATCH < B:
+                    self.tail.setup_cache(TAIL_BATCH, max_len=self.cache_len)
+                    rows = (reply == N).long().argsort(stable=True)[:TAIL_BATCH]  # the unfinished ones first
+                    for a, b in zip(self.main.blocks, self.tail.blocks):
+                        b.attention.cache_k.copy_(a.attention.cache_k[rows])
+                        b.attention.cache_v.copy_(a.attention.cache_v[rows])
+                    reply, t, pos, new = reply[rows], t[rows], pos[rows], new[rows]
+                    decode, in_tail, B = self.decode_tail, True, TAIL_BATCH
+                for _ in range(REFILL_EVERY):
+                    new.copy_(next_token(decode(new, pos), cfg.temperature, None))
+                    t.add_(1).clamp_(max=n_new - 1)  # the clamps are for idle rows, which keep counting
+                    pos.add_(1).clamp_(max=self.cache_len - 1)
+                    record()
+        finally:
+            self.main.reset_cache(free=False)
+            self.tail.reset_cache(free=False)
+        return replies[:N].cpu(), lengths[:N].cpu(), done[:N].cpu()
 
 
 def score(replies, lengths, done, answer, tokenizer, cfg):
@@ -128,15 +215,19 @@ def score(replies, lengths, done, answer, tokenizer, cfg):
     return texts, torch.tensor(rewards), torch.tensor(correct)
 
 
-def sample_groups(model, decode, sampler, split, n_groups, cfg, ctx):
-    """Roll out packs until n_groups groups with mixed results are kept, or max_sample_factor * n_groups
-    groups have been sampled. Returns the kept groups and stats over every sampled group."""
-    kept, stats = [], {"sampled": 0, "correct": 0, "reward": 0.0, "length": 0, "truncated": 0, "replies": 0}
-    G = cfg.group_size
-    while len(kept) < n_groups and stats["sampled"] < cfg.max_sample_factor * n_groups:
-        pack = sampler.next()
-        replies, lengths, done = rollout(model, decode, [split.prompts[i] for i in pack], cfg, ctx)
-        for j, i in enumerate(pack):
+def sample_groups(rollouts, sampler, split, n_groups, keep_rate, cfg, ctx):
+    """Roll out problems until n_groups groups with mixed results are kept, or max_sample_factor * n_groups
+    groups have been sampled. keep_rate, the share of groups kept last time, sets how many to sample at once.
+    A round always runs to its end: stopping early would favour groups with short replies.
+    Returns the kept groups and stats over every sampled group."""
+    kept, stats = [], {"sampled": 0, "kept": 0, "correct": 0, "reward": 0.0, "length": 0, "truncated": 0, "replies": 0}
+    G, limit = cfg.group_size, int(cfg.max_sample_factor * n_groups)
+    while len(kept) < n_groups and stats["sampled"] < limit:
+        want = 1.1 * (n_groups - len(kept)) / max(keep_rate, 1e-3)
+        n = min(max(int(want), cfg.rollout_batch // G), limit - stats["sampled"])  # at least a full batch
+        problems = sampler.next(n)
+        replies, lengths, done = rollouts.sample([split.prompts[i] for i in problems])
+        for j, i in enumerate(problems):
             rows = slice(j * G, (j + 1) * G)
             _, rewards, correct = score(replies[rows], lengths[rows], done[rows], split.answers[i],
                                         ctx.tokenizer, cfg)
@@ -147,8 +238,10 @@ def sample_groups(model, decode, sampler, split, n_groups, cfg, ctx):
             stats["truncated"] += int((~done[rows]).sum())
             stats["replies"] += G
             if 0 < int(correct.sum()) < G:
+                stats["kept"] += 1
                 kept.append({"prompt": split.prompts[i], "replies": replies[rows], "lengths": lengths[rows],
                              "rewards": rewards})
+        keep_rate = stats["kept"] / stats["sampled"]
     return kept[:n_groups], stats
 
 
@@ -228,27 +321,25 @@ def train_on(model, optimizer, x, targets, adv, cfg, gen):
 
 # ------------------------------------------------------------------------------------------- eval
 
-def evaluate(model, decode, split, packs, cfg, ctx):
-    """group_size replies to each test problem in `packs`, decoded in the same packs as training, so the
-    compiled decode step and the KV cache keep one batch shape (a new shape would reallocate the cache
-    under the captured CUDA graph)."""
+def evaluate(rollouts, split, problems, cfg, ctx):
+    """group_size replies to each test problem in `problems`."""
     tokenizer, G = ctx.tokenizer, cfg.group_size
-    correct, passed, length, truncated, samples, problems = 0, 0, 0, 0, [], 0
-    for pack in packs:
-        replies, lengths, done = rollout(model, decode, [split.prompts[i] for i in pack], cfg, ctx)
-        for j, i in enumerate(pack):
+    correct, passed, length, truncated, samples = 0, 0, 0, 0, []
+    for start in range(0, len(problems), MAX_PROBLEMS):
+        part = problems[start:start + MAX_PROBLEMS]
+        replies, lengths, done = rollouts.sample([split.prompts[i] for i in part])
+        for j, i in enumerate(part):
             rows = slice(j * G, (j + 1) * G)
             texts, _, ok = score(replies[rows], lengths[rows], done[rows], split.answers[i], tokenizer, cfg)
             correct += int(ok.sum())
             passed += int(ok.any())
             length += int(lengths[rows].sum())
             truncated += int((~done[rows]).sum())
-            if problems < EVAL_SAMPLES:
+            if len(samples) < EVAL_SAMPLES:
                 samples.append({"question": split.questions[i], "answer": split.answers[i], "reply": texts[0],
                                 "correct": bool(ok[0])})
-            problems += 1
-    n = problems * G
-    return {"accuracy": correct / n, f"pass_at_{G}": passed / problems, "reply_len": length / n,
+    n = len(problems) * G
+    return {"accuracy": correct / n, f"pass_at_{G}": passed / len(problems), "reply_len": length / n,
             "truncated": truncated / n}, samples
 
 
@@ -300,24 +391,27 @@ def main():
     context = min(extra.get("context", 1024), model.max_context)
     max_prompt = context - cfg.max_new_tokens
     ctx = SimpleNamespace(context=context, im_end=template.im_end, pad_id=template.eot, tokenizer=tokenizer)
-    # Every rollout (training, eval, baseline) decodes prompts_per_rollout * group_size rows, so the decode step
-    # compiles once and the KV cache is allocated once. Training runs a separately compiled model; both share
-    # the weights, which the optimizer updates in place, so the CUDA graph sees every update.
-    decode = (lambda t, p: model(t, pos=p)[:, -1, :]) if args.no_compile else compiled_decoder(model)
+
+    def make_rollouts(*splits):
+        """The cache fits the longest prompt of these splits plus a full reply."""
+        longest = max(len(p) for s in splits for p in s.prompts)
+        return Rollouts(model, min(-(-(longest + cfg.max_new_tokens) // 128) * 128, context), cfg, ctx,
+                        compile=not args.no_compile)
     train_model = model if args.no_compile else torch.compile(model)
 
     # ---- baseline: pass rates only ----
     if args.baseline is not None:
-        for name in cfg.data.split(","):
-            split = RLSplit(name, "train", template, max_prompt)
-            sampler = PackSampler(split, cfg.prompts_per_rollout, cfg.seed)
+        splits = {name: RLSplit(name, "train", template, max_prompt) for name in cfg.data.split(",")}
+        rollouts = make_rollouts(*splits.values())
+        for name, split in splits.items():
+            sampler = ProblemSampler(split, cfg.seed)
             t0 = time.time()
             stats = {"sampled": 0, "correct": 0, "mixed": 0, "all_right": 0, "length": 0, "truncated": 0}
             example = None
             while stats["sampled"] < args.baseline:
-                pack = sampler.next()
-                replies, lengths, done = rollout(model, decode, [split.prompts[i] for i in pack], cfg, ctx)
-                for j, i in enumerate(pack):
+                problems = sampler.next(min(args.baseline - stats["sampled"], MAX_PROBLEMS))
+                replies, lengths, done = rollouts.sample([split.prompts[i] for i in problems])
+                for j, i in enumerate(problems):
                     rows = slice(j * cfg.group_size, (j + 1) * cfg.group_size)
                     texts, _, ok = score(replies[rows], lengths[rows], done[rows], split.answers[i], tokenizer, cfg)
                     stats["sampled"] += 1
@@ -343,12 +437,11 @@ def main():
     # ---- data ----
     train = RLSplit(cfg.data, "train", template, max_prompt)
     test = RLSplit(cfg.data, "test", template, max_prompt)
-    sampler = PackSampler(train, cfg.prompts_per_rollout, cfg.seed)
-    eval_packs = PackSampler(test, cfg.prompts_per_rollout, cfg.seed).fixed_packs(
-        cfg.eval_prompts // cfg.prompts_per_rollout)
-    n_eval = sum(map(len, eval_packs))
-    print(f"{cfg.data}: {len(train):,} train problems ({sampler.usable:,} in packs of {cfg.prompts_per_rollout}, "
-          f"{train.dropped} prompts over {max_prompt} tokens dropped), {n_eval} test problems for eval",
+    sampler = ProblemSampler(train, cfg.seed)
+    n_eval = min(cfg.eval_prompts, len(test))
+    eval_problems = ProblemSampler(test, cfg.seed).next(n_eval)
+    rollouts = make_rollouts(train, test)
+    print(f"{cfg.data}: {len(train):,} train problems ({train.dropped} prompts over {max_prompt} tokens dropped), {n_eval} test problems for eval",
           flush=True)
 
     optimizer = train_utils.build_optimizer(model, cfg)
@@ -377,7 +470,7 @@ def main():
 
     def run_eval():
         nonlocal last_eval
-        last_eval, samples = evaluate(model, decode, test, eval_packs, cfg, ctx)
+        last_eval, samples = evaluate(rollouts, test, eval_problems, cfg, ctx)
         eval_log.log(step=step, wall_time_s=time.time() - t_start, **last_eval)
         for s in samples:
             samples_file.write(json.dumps({"step": step, **s}) + "\n")
@@ -392,10 +485,12 @@ def main():
 
     # ---- training loop ----
     run_eval()
+    keep_rate = 1 / cfg.max_sample_factor  # the first step samples as many groups as it's allowed to
     try:
         while step < cfg.steps:
             t0 = time.time()
-            groups, s = sample_groups(model, decode, sampler, train, cfg.prompts_per_step, cfg, ctx)
+            groups, s = sample_groups(rollouts, sampler, train, cfg.prompts_per_step, keep_rate, cfg, ctx)
+            keep_rate = s["kept"] / s["sampled"]
             t1 = time.time()
             lr = cfg.max_lr * min(1.0, (step + 1) / cfg.warmup_steps)
             optimizer.set_lr(lr)
@@ -403,6 +498,7 @@ def main():
             if groups:
                 x, targets, adv = build_batch(groups, template.eot)
                 out = train_on(train_model, optimizer, x, targets, adv, cfg, gen)
+                rollouts.sync()
             step += 1
             r = s["replies"]
             train_log.log(step=step, groups_sampled=s["sampled"], groups_kept=len(groups),

@@ -131,7 +131,7 @@ class DAPOConfig:
     data: str = 'gsm8k'           # RL dataset in llm/rl_data.py
     group_size: int = 16          # replies per problem (G); advantages are rewards normalized within the group
     prompts_per_step: int = 32    # kept groups per step: 512 replies at G = 16
-    prompts_per_rollout: int = 4  # problems with equally long prompts decoded together: batch 64 at G = 16
+    rollout_batch: int = 512      # replies decoded at once; a finished reply's row goes to the next one
     max_sample_factor: float = 4.0  # dynamic sampling gives up after this many * prompts_per_step groups
     updates_per_step: int = 4     # optimizer steps per batch of rollouts (mini-batches of 128 replies)
     micro_batch: int = 8          # replies per forward/backward
@@ -151,7 +151,7 @@ class DAPOConfig:
     grad_clip: float = 1.0
 
     eval_interval: int = 10       # rollout steps
-    eval_prompts: int = 256       # fixed test problems (whole packs of prompts_per_rollout), group_size samples each
+    eval_prompts: int = 256       # fixed test problems, group_size samples each
     seed: int = 70
 
     def __post_init__(self):

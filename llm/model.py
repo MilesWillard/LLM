@@ -138,7 +138,8 @@ class MaskedAttention(nn.Module):
         return q_embed, k_embed
 
     def forward(self,x,cos,sin,pos=None):
-        # pos: with the KV cache on, the positions of these C tokens (consecutive, a long tensor of length C).
+        # pos: with the KV cache on, the positions of these C tokens (consecutive, a long tensor of length C, or
+        # (B, C) when each row is at its own position).
         # None means positions 0..C-1: training, or the prefill when the cache is on.
         B, C, _ = x.shape
         H, Hkv, dk, dv = self.heads, self.kv_heads, self.dk, self.dv
@@ -163,11 +164,17 @@ class MaskedAttention(nn.Module):
             # rejected tokens left over from an earlier verify until they're overwritten, so rolling back
             # is just passing a smaller pos. Fixed shapes (no [:pos+1] slice) and pos as a tensor, so the
             # step can be captured in a CUDA graph.
-            self.cache_k.index_copy_(2, pos, K.transpose(1, 2))
-            self.cache_v.index_copy_(2, pos, V.transpose(1, 2))
+            if pos.dim() == 2:
+                rows = torch.arange(B, device=x.device)[:, None]
+                self.cache_k[rows, :, pos] = K
+                self.cache_v[rows, :, pos] = V
+            else:
+                self.cache_k.index_copy_(2, pos, K.transpose(1, 2))
+                self.cache_v.index_copy_(2, pos, V.transpose(1, 2))
             if C <= MAX_QUERIES:
                 QKV = flash_decode(Q,self.cache_k,self.cache_v,pos)  # parallel over the cached tokens
             else:
+                assert pos.dim() == 1, f"one position per row works for at most {MAX_QUERIES} new tokens"
                 QKV = flash_attention_cached(Q,self.cache_k,self.cache_v,pos)  # parallel over the new tokens
             QKV = QKV.view(B, C, H * dv)
             return QKV.to(x.dtype) @ self.w_o
@@ -265,7 +272,8 @@ class Transformer(nn.Module):
         x = self.embed(x)
         context = x.shape[1]
         assert context <= self.max_context, f"context {context} > max_context {self.max_context}"
-        # pos (long tensor, length context): positions of these tokens, to attend to the KV cache.
+        # pos (long tensor, length context, or (batch, context) for one position per row): positions of these
+        # tokens, to attend to the KV cache.
         # None means 0..context-1: training, or the prefill when the cache is on.
         attn = self.blocks[0].attention
         if attn.use_cache:
@@ -279,8 +287,9 @@ class Transformer(nn.Module):
             cos = self.rope_cos[:, :context].to(qk_dtype)
             sin = self.rope_sin[:, :context].to(qk_dtype)
         else:
-            cos = self.rope_cos[:, pos].to(qk_dtype)
-            sin = self.rope_sin[:, pos].to(qk_dtype)
+            p = pos if pos.dim() == 2 else pos[None]
+            cos = self.rope_cos[0, p].to(qk_dtype)  # (1 or batch, context, 1, head_size)
+            sin = self.rope_sin[0, p].to(qk_dtype)
         for block in self.blocks:
             x = block(x,cos,sin,pos)
         x = self.RMS(x)

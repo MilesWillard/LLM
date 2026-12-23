@@ -29,7 +29,7 @@ AUTOTUNE_CONFIGS = [
 
 @triton.autotune(configs=AUTOTUNE_CONFIGS, key=['DK', 'GROUP', 'SPLIT', 'ROWS'], **AUTOTUNE_CACHE)
 @triton.jit
-def forward_kernel(q_ptr,k_ptr,v_ptr,o_ptr,l_ptr,pos_ptr,q_strides_b,q_strides_c,q_strides_h,
+def forward_kernel(q_ptr,k_ptr,v_ptr,o_ptr,l_ptr,pos_ptr,pos_strides_b,q_strides_b,q_strides_c,q_strides_h,
                     k_strides_b,k_strides_c,k_strides_h,
                     v_strides_b,v_strides_c,v_strides_h,
                     o_strides_b,o_strides_h,o_strides_c,o_strides_s,
@@ -41,7 +41,8 @@ def forward_kernel(q_ptr,k_ptr,v_ptr,o_ptr,l_ptr,pos_ptr,q_strides_b,q_strides_c
 
     # The first new token's position; the CONTEXT new tokens are consecutive. It's read from GPU memory because CUDA
     # graphs replay the arguments they were recorded with: a plain number would stay at its first value.
-    start = tl.load(pos_ptr).to(tl.int32)
+    # pos_strides_b is 0 when the whole batch is at the same position, and steps to the row's own one otherwise.
+    start = tl.load(pos_ptr + batch_idx*pos_strides_b).to(tl.int32)
 
     # GQA: each K/V head is shared by GROUP consecutive Q heads (GROUP = 1 is ordinary multi-head attention).
     # One block holds every query that needs this K/V head, a row for each (head, new token) pair:
@@ -110,7 +111,7 @@ def forward_kernel(q_ptr,k_ptr,v_ptr,o_ptr,l_ptr,pos_ptr,q_strides_b,q_strides_c
 # The answer over the whole cache is the average of the O's weighted by softmax(L): the same online softmax as
 # above, with splits in place of tokens. One program per Q head and new token. It's too small to be worth autotuning.
 @triton.jit
-def merge_kernel(o_ptr,l_ptr,out_ptr,pos_ptr,
+def merge_kernel(o_ptr,l_ptr,out_ptr,pos_ptr,pos_strides_b,
                  o_strides_b,o_strides_h,o_strides_c,o_strides_s,
                  l_strides_b,l_strides_h,l_strides_c,l_strides_s,
                  out_strides_b,out_strides_c,out_strides_h,
@@ -121,7 +122,7 @@ def merge_kernel(o_ptr,l_ptr,out_ptr,pos_ptr,
     offs_d = tl.arange(0,DK)
 
     # Only the splits this token can see
-    pos = tl.load(pos_ptr).to(tl.int32) + q_idx
+    pos = tl.load(pos_ptr + batch_idx*pos_strides_b).to(tl.int32) + q_idx
     n_splits = pos // SPLIT + 1
 
     O_old = tl.zeros((DK,),dtype=tl.float32)
@@ -171,9 +172,10 @@ def forward(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor, pos: torch.Tensor
     o_strides_b,o_strides_h,o_strides_c,o_strides_s,_ = O.stride()
     l_strides_b,l_strides_h,l_strides_c,l_strides_s = L.stride()
     out_strides_b,out_strides_c,out_strides_h,_ = out.stride()
+    pos_strides_b = pos.stride(0) if pos.dim() == 2 else 0  # one position per row, or one for the whole batch
 
     def run_splits(pos):
-        forward_kernel[(B, Hkv, n_splits)](Q,K,V,O,L,pos,q_strides_b,q_strides_c,q_strides_h,
+        forward_kernel[(B, Hkv, n_splits)](Q,K,V,O,L,pos,pos_strides_b,q_strides_b,q_strides_c,q_strides_h,
                                            k_strides_b,k_strides_c,k_strides_h,
                                            v_strides_b,v_strides_c,v_strides_h,
                                            o_strides_b,o_strides_h,o_strides_c,o_strides_s,
@@ -189,7 +191,7 @@ def forward(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor, pos: torch.Tensor
         _tuned.add(key)
 
     run_splits(pos)
-    merge_kernel[(B, H, C)](O,L,out,pos,o_strides_b,o_strides_h,o_strides_c,o_strides_s,
+    merge_kernel[(B, H, C)](O,L,out,pos,pos_strides_b,o_strides_b,o_strides_h,o_strides_c,o_strides_s,
                          l_strides_b,l_strides_h,l_strides_c,l_strides_s,
                          out_strides_b,out_strides_c,out_strides_h,BLOCK_SIZE_S=16,DK=D,SPLIT=SPLIT)
     return out
@@ -216,7 +218,8 @@ def flash_decode(q: Tensor, k: Tensor, v: Tensor, pos: Tensor) -> Tensor:
     for more.
 
     q: (batch, new_tokens, heads, head_dim). k, v: the whole cache, (batch, kv_heads, cache_len, head_dim), where heads is
-    a multiple of kv_heads. pos: the new tokens' positions, an integer tensor on the GPU. They must be consecutive and
+    a multiple of kv_heads. pos: the new tokens' positions, an integer tensor on the GPU: (new_tokens,) if every row of
+    the batch is at the same position, or (batch, new_tokens) for one per row. Each row's must be consecutive and
     less than cache_len (not checked, since that would make the CPU wait for the GPU). Returns the same shape as q.
     Works with torch.compile, including mode="reduce-overhead". No autograd.
     """
@@ -228,8 +231,8 @@ def flash_decode(q: Tensor, k: Tensor, v: Tensor, pos: Tensor) -> Tensor:
         raise ValueError(f"q's heads must be a multiple of k and v's heads, got {q.shape[2]} and {k.shape[1]}")
     if not (q.dtype == k.dtype == v.dtype):
         raise ValueError(f"q, k, v must have the same dtype, got {q.dtype}, {k.dtype}, {v.dtype}")
-    if pos.shape != (q.shape[1],) or pos.is_floating_point():
-        raise ValueError(f"pos must be an integer tensor with one position per new token ({q.shape[1]}), got {pos.dtype} {tuple(pos.shape)}")
+    if pos.shape not in ((q.shape[1],), (q.shape[0], q.shape[1])) or pos.is_floating_point():
+        raise ValueError(f"pos must be an integer tensor of shape ({q.shape[1]},) or ({q.shape[0]}, {q.shape[1]}), got {pos.dtype} {tuple(pos.shape)}")
     if not q.stride(dim=-1) == 1 or not k.stride(dim=-1) == 1 or not v.stride(dim=-1) == 1:
         raise ValueError(f"q, k, v must be contiguous in the last dimension (head_dim), got strides {q.stride()}, {k.stride()}, {v.stride()}")
     head_dim = q.shape[-1]
