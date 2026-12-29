@@ -4,6 +4,15 @@
   python pretrain.py new    --run-name NAME --dataset fineweb_edu:0.8,pg19:0.2    # a mixture (relative weights)
   python pretrain.py resume runs/NAME
   python pretrain.py branch runs/NAME/ckpt/pre_decay.pt --run-name NEW_NAME [--steps N] [--decay-frac F] [--eval-interval N] [--dataset MIX]
+  python pretrain.py extend runs/NAME/final.pt --run-name NEW_NAME --rope-scale 32 --context 32768 [TrainConfig overrides]
+
+`extend` is long-context training with YaRN: the parent's weights, its model config with a new rope_scale
+(relative to the context it was pretrained on, model_cfg.rope_context), a fresh optimizer and schedule from
+step 0. Every TrainConfig field can be set, as with `new`; the defaults are TrainConfig's, so pass at least
+--steps, --max-lr, --context, --batch-size and --accumulation-steps, and fewer --val-eval-seqs/--train-eval-seqs
+(each one is a whole window). E.g. 400 steps, lr 1.5e-4, 5% warmup then a linear decay to 0:
+  --steps 400 --max-lr 1.5e-4 --warmup-frac 0.05 --decay-frac 0.95 --batch-size 1 --accumulation-steps 16
+  --eval-interval 50 --ckpt-interval 100 --val-eval-seqs 40 --train-eval-seqs 10 --dataset pg19:0.7,fineweb_edu:0.3
 
 Every run lives in runs/<name>/:
   config.json                 model + train config, dataset stats, lineage
@@ -52,9 +61,15 @@ def parse_args():
     # "not given" from "given the default"; the real defaults live in TrainConfig.
     new = subparsers.add_parser("new", parents=[common, run_name], help="start a fresh run")
     new.add_argument("--preset", choices=sorted(PRESETS), default="gpt2_small", help="model size (see model.PRESETS)")
-    for f in fields(TrainConfig):
-        kwargs = dict(choices=['wsd', 'cosine']) if f.name == 'schedule' else {}
-        new.add_argument("--" + f.name.replace("_", "-"), dest=f.name, type=f.type, default=None, **kwargs)
+    extend = subparsers.add_parser("extend", parents=[common, run_name],
+                                   help="long-context training with YaRN, from a checkpoint's weights (fresh optimizer)")
+    extend.add_argument("checkpoint", type=Path, help="e.g. runs/my-run/final.pt (any checkpoint with weights)")
+    extend.add_argument("--rope-scale", dest="rope_scale", type=float, required=True,
+                        help="YaRN factor s: the new max context is s * the parent's rope_context")
+    for p in (new, extend):
+        for f in fields(TrainConfig):
+            kwargs = dict(choices=['wsd', 'cosine']) if f.name == 'schedule' else {}
+            p.add_argument("--" + f.name.replace("_", "-"), dest=f.name, type=f.type, default=None, **kwargs)
 
     resume = subparsers.add_parser("resume", parents=[common], help="continue an interrupted run in its own folder")
     resume.add_argument("run_dir", type=Path, help="e.g. runs/my-run")
@@ -72,12 +87,12 @@ def parse_args():
     args = parser.parse_args()
 
     # Fail before anything slow happens.
-    if args.mode in ("new", "branch"):
+    if args.mode in ("new", "branch", "extend"):
         if (RUNS_PATH / args.run_name).exists():
             parser.error(f"runs/{args.run_name} already exists. Pick a different --run-name, or use `resume`.")
     if args.mode == "resume" and not (args.run_dir / "ckpt" / "latest.pt").is_file():
         parser.error(f"no checkpoint to resume at {args.run_dir / 'ckpt' / 'latest.pt'}")
-    if args.mode == "branch" and not args.checkpoint.is_file():
+    if args.mode in ("branch", "extend") and not args.checkpoint.is_file():
         parser.error(f"checkpoint not found: {args.checkpoint}")
     return args
 
@@ -99,7 +114,8 @@ def main():
     args = parse_args()
 
     # ---- configs: built in exactly one place ----
-    ckpt = None
+    ckpt = None          # resume/branch: a training checkpoint, restored with its optimizer, step and RNG
+    init_weights = None  # extend: only the weights of the parent
     if args.mode == "new":
         run_dir = RUNS_PATH / args.run_name
         model_cfg = PRESETS[args.preset]
@@ -112,7 +128,7 @@ def main():
         model_cfg = ModelConfig(**ckpt["model_cfg"])
         train_cfg = TrainConfig(**ckpt["train_cfg"])   # no overrides: a resume continues the same run
         init_from = ckpt["extra"].get("init_from")
-    else:  # branch
+    elif args.mode == "branch":
         run_dir = RUNS_PATH / args.run_name
         ckpt = train_utils.load_checkpoint(args.checkpoint, device)
         if "optimizer" not in ckpt:
@@ -122,6 +138,14 @@ def main():
         init_from = project_relative(args.checkpoint)
         if ckpt["step"] >= train_cfg.steps:
             raise SystemExit(f"the checkpoint is already at step {ckpt['step']}; pass --steps larger than that")
+    else:  # extend
+        run_dir = RUNS_PATH / args.run_name
+        parent = train_utils.load_checkpoint(args.checkpoint, device)
+        model_cfg = replace(ModelConfig(**parent["model_cfg"]), rope_scale=args.rope_scale)
+        train_cfg = replace(TrainConfig(), **overrides_from(args, {f.name for f in fields(TrainConfig)}))
+        init_weights = parent["model"]
+        init_from = project_relative(args.checkpoint)
+        del parent
 
     if ckpt is None:
         torch.manual_seed(train_cfg.seed)
@@ -136,8 +160,13 @@ def main():
 
     # ---- model and optimizer ----
     model = Transformer(model_cfg)
+    assert train_cfg.context <= model.max_context, \
+        f"context {train_cfg.context} > the model's max context {model.max_context} (rope_context * rope_scale)"
     if ckpt is not None:
         model.load_state_dict(ckpt["model"])
+    if init_weights is not None:
+        model.load_state_dict(init_weights)
+        del init_weights
     model = model.to(device=device, dtype=dt)
     if not args.no_compile:
         model = torch.compile(model)
