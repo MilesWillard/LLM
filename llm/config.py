@@ -21,6 +21,11 @@ class ModelConfig:
     # RoPE base: pair i of a head rotates by pos * rope_theta^(-2i/head_size). Checkpoints saved before
     # this field existed used 10000, the default.
     rope_theta: float = 10000.0
+    # YaRN context extension (model.Rotary): rope_context is the context the model was pretrained on,
+    # rope_scale how many times longer it should now handle (1 = plain RoPE). The model's max context
+    # defaults to rope_context * rope_scale. Checkpoints saved before these fields get 1024 and 1.
+    rope_context: int = 1024
+    rope_scale: float = 1.0
 
     def __post_init__(self):
         assert self.dim % self.heads == 0

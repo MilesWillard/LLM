@@ -12,7 +12,7 @@ A decoder-only transformer written in PyTorch, growing step by step from a basic
 | Embedding | Lookup with a **hand-written backward pass** (scatter-add of gradients) |
 | Feed-forward | Gated (ReGLU-style): softplus gate × linear projection, then down projection |
 | Activation | Softplus ("smooth ReLU") with a **hand-written backward pass** |
-| Positional encoding | Rotary (RoPE) on Q and K: a `Rotary` module holds half-width fp32 cos/sin tables (θ = `ModelConfig.rope_theta`), and the rotation runs in fp32 and rounds once |
+| Positional encoding | Rotary (RoPE) on Q and K: a `Rotary` module holds half-width fp32 cos/sin tables (θ = `ModelConfig.rope_theta`), and the rotation runs in fp32 and rounds once. **YaRN** context extension (`rope_scale`, `rope_context`): per-frequency interpolation and the attention temperature |
 | Initialization | GPT-2 style, with scaled residual projections |
 | Tokenizer | Byte-level BPE (Hugging Face `tokenizers`); the current one is GPT-2's plus chat special tokens |
 | Training | Muon (compiled, on the hidden matrices) + AdamW (embeddings, output, gains), warmup + WSD or cosine schedule, bf16 autocast, `torch.compile`, gradient accumulation, resumable checkpoints, branching from the pre-decay checkpoint or any kept step |

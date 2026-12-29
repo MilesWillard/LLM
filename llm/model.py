@@ -85,15 +85,29 @@ class Rotary(nn.Module):
     Pair i of a head is (x[i], x[i + d/2]) (the split-half layout), rotated by the angle pos * inv_freq[i],
     where inv_freq[i] = theta^(-2i/d). The tables are fp32, (max_context, d/2): only the d/2 distinct angles,
     not duplicated to the full head size. Non-persistent buffers: they follow model.to(device) (and
-    model.to(dtype), like any float buffer) and aren't saved in checkpoints. Context extension
-    (position interpolation, YaRN) only changes inv_freq, plus a scale on cos and sin, so it belongs here."""
-    def __init__(self, head_size: int, max_context: int, theta: float = 10000.0):
+    model.to(dtype), like any float buffer) and aren't saved in checkpoints.
+
+    YaRN context extension (Peng et al. 2023), when scale > 1: the model was trained on original_context
+    positions and should now handle scale times as many. Pair i turns r_i = original_context * inv_freq[i] / 2pi
+    times over the original context. Pairs with r_i > beta (many turns: local, high-frequency) are left alone,
+    pairs with r_i < alpha (less than a turn: never saw a whole period) are interpolated, inv_freq / scale, and
+    the ones between blend linearly. Then the logits are sharpened by a temperature: cos and sin are both
+    multiplied by 0.1 ln(scale) + 1, so q.k grows by its square. alpha = 1 and beta = 32 are the paper's
+    values for LLaMA. scale = 1 is plain RoPE, exactly."""
+    def __init__(self, head_size: int, max_context: int, theta: float = 10000.0,
+                 scale: float = 1.0, original_context: int = 1024, alpha: float = 1.0, beta: float = 32.0):
         super().__init__()
         assert head_size % 2 == 0
         inv_freq = 1.0 / (theta ** (torch.arange(0, head_size, 2, dtype=torch.float32) / head_size))
+        mscale = 1.0
+        if scale > 1:
+            turns = original_context * inv_freq / (2 * math.pi)
+            keep = ((turns - alpha) / (beta - alpha)).clamp(0, 1)  # 1: extrapolate (unchanged), 0: interpolate
+            inv_freq = keep * inv_freq + (1 - keep) * inv_freq / scale
+            mscale = 0.1 * math.log(scale) + 1
         angles = torch.outer(torch.arange(max_context, dtype=torch.float32), inv_freq)  # (max_context, d/2)
-        self.register_buffer("cos", angles.cos(), persistent=False)
-        self.register_buffer("sin", angles.sin(), persistent=False)
+        self.register_buffer("cos", angles.cos() * mscale, persistent=False)
+        self.register_buffer("sin", angles.sin() * mscale, persistent=False)
 
     def forward(self, context: int, pos=None):
         """cos, sin for these positions, shaped to broadcast against (batch, context, heads, d/2).
@@ -236,7 +250,7 @@ class TransformerBlock(nn.Module):
         return x
     
 class Transformer(nn.Module):
-    def __init__(self,cfg: ModelConfig, max_context: int = 1024):
+    def __init__(self,cfg: ModelConfig, max_context: int = None):
         super().__init__()
         self.cfg = cfg
         dim = self.cfg.dim
@@ -254,9 +268,10 @@ class Transformer(nn.Module):
         for block in self.blocks:
             nn.init.normal_(block.attention.w_o, mean=0.0, std=0.02 / math.sqrt(2 * layers))
             nn.init.normal_(block.feed_forward.end.weights, mean=0.0, std=0.02 / math.sqrt(2 * layers))
-        # RoPE tables depend only on position and head size: built once, up to max_context
-        self.max_context = max_context
-        self.rope = Rotary(dk, max_context, self.cfg.rope_theta)
+        # RoPE tables depend only on position and head size: built once, up to max_context, which defaults
+        # to the context the RoPE setup is meant for (rope_context, times rope_scale after a YaRN extension)
+        self.max_context = max_context or round(cfg.rope_context * cfg.rope_scale)
+        self.rope = Rotary(dk, self.max_context, cfg.rope_theta, cfg.rope_scale, cfg.rope_context)
 
     def setup_cache(self, batch_size, max_len=None, device=None, dtype=None):
         """Turn on the KV cache in every layer for generation. The prefill is model(prompt); after it,
