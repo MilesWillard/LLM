@@ -119,11 +119,13 @@ class SFTConfig:
     grad_clip: float = 1.0
 
     eval_interval: int = 200      # optimizer steps
+    ckpt_interval: int = 400      # overwrite ckpt/latest.pt every N optimizer steps; must be a multiple of eval_interval
     val_rows: int = 500           # validation conversations per dataset, evenly spaced through its split
 
     seed: int = 70
 
     def __post_init__(self):
+        assert self.ckpt_interval % self.eval_interval == 0, "ckpt_interval must be a multiple of eval_interval"
         parse_mixture(self.data)
 
     @property

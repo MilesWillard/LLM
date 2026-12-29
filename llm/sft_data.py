@@ -263,6 +263,19 @@ class MixtureSampler:
         self.cursor = [0] * len(splits)
         self.context, self.pad_id = splits[0].context, splits[0].pad_id
 
+    def state_dict(self):
+        """Where the sampler is in the data, for a checkpoint: only tensors, lists and ints."""
+        return {"gen": self.gen.get_state(), "order": self.order, "cursor": list(self.cursor)}
+
+    def load_state_dict(self, state):
+        """Continue from a state_dict(): the next batches are the ones the saved sampler would have made."""
+        sizes = [len(o) for o in state["order"]]
+        assert sizes == [len(s) for s in self.splits], \
+            f"the SFT data changed since the checkpoint: {sizes} conversations then, {[len(s) for s in self.splits]} now"
+        self.gen.set_state(state["gen"].cpu())  # load_checkpoint may have put these on the GPU
+        self.order = [o.cpu() for o in state["order"]]
+        self.cursor = list(state["cursor"])
+
     def next_item(self, d):
         if self.cursor[d] == len(self.order[d]):
             self.order[d] = torch.randperm(len(self.splits[d]), generator=self.gen)

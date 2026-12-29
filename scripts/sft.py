@@ -3,6 +3,10 @@
   python sft.py runs/big_d1344 --run-name sft_v1                       # from runs/big_d1344/final.pt
   python sft.py runs/big_d1344/final.pt --run-name sft_mix --data smol_smoltalk:0.85,forum:0.15 --epochs 2
   python sft.py runs/big_d1344 --run-name sft_lr3e-4 --max-lr 3e-4     # any SFTConfig field (llm/config.py)
+  python sft.py resume runs/sft_v1                                     # continue an interrupted run from its last checkpoint
+
+`resume` takes everything (model, config, optimizer, position in the data) from runs/<name>/ckpt/latest.pt and
+continues in the same folder, on exactly the batches the run would have seen. Log rows after the checkpoint are redone.
 
 Each batch row is one conversation, right-padded to the context length (llm/sft_data.py). The loss covers
 only the assistant's replies and their <|im_end|>, averaged over every learned token in the optimizer step.
@@ -17,12 +21,14 @@ prints their norms first, so you can see whether they were trained.
 
 Build the data first: scripts/data_prep/build_sft_dataset.py --dataset smol_smoltalk
 
-Writes runs/<name>/: config.json, train_steps.csv, eval.csv, final.pt (export, used by sample.py, which
-then formats prompts with the chat template and stops at <|im_end|>), loss.png, DONE.
+Writes runs/<name>/: config.json, train_steps.csv, eval.csv, ckpt/latest.pt (resumable, overwritten every
+ckpt_interval steps), final.pt (export, used by sample.py, which then formats prompts with the chat template and
+stops at <|im_end|>), loss.png, DONE.
 """
 import argparse
 import json
 import math
+import sys
 import time
 from dataclasses import asdict, fields, replace
 from pathlib import Path
@@ -38,6 +44,15 @@ from llm.train_utils import CSVLogger
 
 
 def parse_args():
+    if sys.argv[1:2] == ["resume"]:
+        parser = argparse.ArgumentParser(prog="sft.py resume", description="continue an interrupted run in its own folder")
+        parser.add_argument("run_dir", type=Path, help="e.g. runs/sft_v1")
+        parser.add_argument("--no-compile", action="store_true", help="skip torch.compile (quick tests, Mac)")
+        args = parser.parse_args(sys.argv[2:])
+        if not (args.run_dir / "ckpt" / "latest.pt").is_file():
+            parser.error(f"no checkpoint to resume at {args.run_dir / 'ckpt' / 'latest.pt'}")
+        args.resume = True
+        return args
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("init", type=Path, help="checkpoint to start from, or a run folder (uses its final.pt)")
     parser.add_argument("--run-name", required=True, help="name of the new folder in runs/")
@@ -50,7 +65,8 @@ def parse_args():
     if not args.init.is_file():
         parser.error(f"checkpoint not found: {args.init}")
     if (RUNS_PATH / args.run_name).exists():
-        parser.error(f"runs/{args.run_name} already exists. Pick a different --run-name.")
+        parser.error(f"runs/{args.run_name} already exists. Pick a different --run-name, or use `resume`.")
+    args.resume = False
     return args
 
 
@@ -72,18 +88,23 @@ def reset_chat_rows(model, template, seed):
 
 def main():
     args = parse_args()
-    cfg = replace(SFTConfig(), **{k: v for k, v in vars(args).items() if k in {f.name for f in fields(SFTConfig)}
-                                  and v is not None})
+    # ---- config, and the starting model with its tokenizer ----
+    if args.resume:
+        run_dir = args.run_dir
+        ckpt = train_utils.load_checkpoint(run_dir / "ckpt" / "latest.pt", device)
+        cfg = SFTConfig(**ckpt["train_cfg"])  # no overrides: a resume continues the same run
+    else:
+        run_dir = RUNS_PATH / args.run_name
+        ckpt = train_utils.load_checkpoint(args.init, device)
+        cfg = replace(SFTConfig(), **{k: v for k, v in vars(args).items() if k in {f.name for f in fields(SFTConfig)}
+                                      and v is not None})
     torch.manual_seed(cfg.seed)
-    run_dir = RUNS_PATH / args.run_name
-
-    # ---- starting model and its tokenizer ----
-    ckpt = train_utils.load_checkpoint(args.init, device)
     init_extra = ckpt.get("extra", {})
     tok_rel = init_extra["tokenizer"]  # e.g. data/tokenizers/gpt2.json
     template = ChatTemplate(Tokenizer.from_file(str(LLM_PATH / tok_rel)).compile())
     model = train_utils.load_model(ckpt, device)
-    del ckpt
+    if not args.resume:
+        del ckpt
     if not init_extra.get("sft"):
         reset_chat_rows(model, template, cfg.seed)
     model = model.to(dtype=dt)
@@ -110,26 +131,39 @@ def main():
         model = torch.compile(model)
     optimizer = train_utils.build_optimizer(model, cfg)
 
+    step, tokens_seen, best_val = 0, 0, float("inf")
+    if args.resume:
+        step, tokens_seen = train_utils.restore_training_state(ckpt, optimizer)
+        sampler.load_state_dict(init_extra["sampler"])
+        best_val = init_extra["val_loss"]
+        del ckpt
+
     # ---- run folder ----
-    run_dir.mkdir(parents=True)
-    init = args.init.resolve()
-    config = {"run_name": run_dir.name, "mode": "sft",
-              "init_from": str(init.relative_to(LLM_PATH) if init.is_relative_to(LLM_PATH) else init),
-              "model_cfg": asdict(getattr(model, "_orig_mod", model).cfg), "sft_cfg": asdict(cfg),
-              "steps": steps, "epochs_at_end": epochs, "train_conversations": {s.name: len(s) for s in train},
-              "val_conversations": {n: v[0].shape[0] for n, v in val.items()},
-              "device": str(device), "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if args.resume:
+        config = json.loads((run_dir / "config.json").read_text())
+        config.setdefault("resumed", []).append({"at_step": step, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+    else:
+        run_dir.mkdir(parents=True)
+        init = args.init.resolve()
+        config = {"run_name": run_dir.name, "mode": "sft",
+                  "init_from": str(init.relative_to(LLM_PATH) if init.is_relative_to(LLM_PATH) else init),
+                  "model_cfg": asdict(getattr(model, "_orig_mod", model).cfg), "sft_cfg": asdict(cfg),
+                  "steps": steps, "epochs_at_end": epochs, "train_conversations": {s.name: len(s) for s in train},
+                  "val_conversations": {n: v[0].shape[0] for n, v in val.items()},
+                  "device": str(device), "started": time.strftime("%Y-%m-%d %H:%M:%S")}
     with open(run_dir / "config.json", "w") as f:
         json.dump(config, f, indent=2)
     print(json.dumps(config, indent=2), flush=True)
 
     multi = len(names) > 1
+    resume_step = step if args.resume else None  # the logs continue after the checkpoint's step
     train_log = CSVLogger(run_dir / "train_steps.csv",
-                          ["step", "train_loss", "learned_tokens", "grad_norm", "lr", "step_time_s"])
+                          ["step", "train_loss", "learned_tokens", "grad_norm", "lr", "step_time_s"],
+                          resume_step=resume_step)
     eval_log = CSVLogger(run_dir / "eval.csv", ["step", "val_loss", "wall_time_s"]
-                         + ([f"val_loss_{n}" for n in names] if multi else []), flush_every=1)
+                         + ([f"val_loss_{n}" for n in names] if multi else []), resume_step=resume_step, flush_every=1)
     t_start = time.time()
-    step, best_val = 0, float("inf")
+    extra = {"init_from": config["init_from"], "tokenizer": tok_rel, "context": cfg.context, "sft": True, "data": cfg.data}
 
     def run_eval():
         nonlocal best_val
@@ -143,7 +177,8 @@ def main():
 
     # ---- training loop ----
     model.train()
-    run_eval()
+    if not args.resume:
+        run_eval()  # first point of the curve (a resumed run already has it)
     try:
         while step < steps:
             t0 = time.time()
@@ -166,19 +201,22 @@ def main():
             optimizer.step()
             model.zero_grad(set_to_none=True)
             step += 1
+            tokens_seen += sum(x.numel() for x, _ in batches)  # padding included, as pretraining counts them
             train_log.log(step=step, train_loss=loss_val.item(), learned_tokens=total.item(), grad_norm=grad_norm,
                           lr=lr, step_time_s=time.time() - t0)
             if step % cfg.eval_interval == 0 or step == steps:
                 train_log.flush()
                 run_eval()
+                if step % cfg.ckpt_interval == 0 and step < steps:  # at the end, final.pt is written instead
+                    train_utils.save_checkpoint(run_dir / "ckpt" / "latest.pt", model, optimizer, train_cfg=cfg,
+                                                step=step, tokens_seen=tokens_seen,
+                                                extra={**extra, "val_loss": best_val, "sampler": sampler.state_dict()})
     finally:
         train_log.close()
         eval_log.close()
 
     # ---- finish ----
-    extra = {"init_from": config["init_from"], "tokenizer": tok_rel, "context": cfg.context, "sft": True,
-             "data": cfg.data, "step": step, "val_loss": best_val}
-    train_utils.save_checkpoint(run_dir / "final.pt", model, extra=extra)
+    train_utils.save_checkpoint(run_dir / "final.pt", model, extra={**extra, "step": step, "val_loss": best_val})
     train_utils.plot_run(run_dir)
     with open(run_dir / "DONE", "w") as f:
         f.write(f"finished {time.strftime('%Y-%m-%d %H:%M:%S')} after {time.time() - t_start:.0f}s, "
