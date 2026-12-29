@@ -3,6 +3,7 @@
   uv run scripts/chat.py runs/sft_v1                    # opens http://127.0.0.1:8000
   uv run scripts/chat.py runs/sft_v1 --host 0.0.0.0     # reachable from other machines on your network
   uv run scripts/chat.py runs/sft_v1 --temperature 0.7 --top-p 0.9   # starting values (the page can change them)
+  uv run scripts/chat.py runs/sft_v2 --context 32768    # a longer window than SFT used (YaRN models)
 
 The KV cache lives for the whole conversation. Each new user turn is appended to it in one eager forward
 pass at the current position, model(new_tokens, pos=...), so earlier turns are never prefilled again. The
@@ -16,9 +17,11 @@ What the append feeds, for the conversation template in llm/sft_data.py:
 The <|im_end|> that ends a reply is sampled but never decoded (the reply is over), so it goes in at the start
 of the next append. A reply you stop early gets an <|im_end|> too, so the conversation stays well formed.
 
-The conversation can't be longer than the context window (1024 tokens for sft_v1). When it's full, the reply
-stops and the page offers a new chat. Sliding the window would change every cached key (RoPE positions are
-relative to the window start), so it would mean a full re-prefill anyway.
+The conversation can't be longer than the context window: the context the checkpoint was fine-tuned with (1024
+tokens for sft_v1), or --context, up to the model's max context. Past the SFT context the model has only seen
+plain text, never chats, so long conversations there are untested. When the window is full, the reply stops and
+the page offers a new chat. Sliding the window would change every cached key (RoPE positions are relative to the
+window start), so it would mean a full re-prefill anyway.
 
 The server handles one request at a time on the main thread, which also owns the CUDA graphs. Stopping a
 reply from the page closes its connection, and the server notices on its next write.
@@ -41,6 +44,8 @@ from llm.sft_data import ChatTemplate, SPECIAL
 from sample import compiled_decoder, next_token
 
 PAGE = Path(__file__).with_name("chat.html")
+APPEND_CHUNK = 2048  # tokens per forward pass when a turn is appended. The model returns logits for every token it's
+                     # fed, 200 KB each in fp32, so a 30k-token turn in one pass would need 6 GB for them
 
 
 def parse_args():
@@ -50,6 +55,9 @@ def parse_args():
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--temperature", type=float, default=0.8, help="0 always takes the likeliest token")
     parser.add_argument("--top-p", type=float, default=0.9, help="nucleus sampling; 1 turns it off")
+    parser.add_argument("--context", type=int, default=None,
+                        help="context window in tokens, up to the model's max context (default: the context it was "
+                             "fine-tuned with). Longer than that is untested for chat")
     args = parser.parse_args()
     if args.checkpoint.is_dir():
         args.checkpoint = args.checkpoint / "final.pt"
@@ -93,10 +101,12 @@ class Conversation:
         self.reset()
 
     def append(self, ids):
-        """Feed ids at positions filled..filled+n-1 in one forward pass; returns the logits after the last."""
-        pos = torch.arange(self.filled, self.filled + len(ids), device=device)
-        logits = self.model(torch.tensor([ids], device=device), pos=pos)[0, -1, :]
-        self.filled += len(ids)
+        """Feed ids at positions filled..filled+n-1, APPEND_CHUNK at a time; returns the logits after the last."""
+        for i in range(0, len(ids), APPEND_CHUNK):
+            chunk = ids[i:i + APPEND_CHUNK]
+            pos = torch.arange(self.filled, self.filled + len(chunk), device=device)
+            logits = self.model(torch.tensor([chunk], device=device), pos=pos)[0, -1, :]
+            self.filled += len(chunk)
         return logits
 
     def reply(self, message, temperature, top_p):
@@ -219,7 +229,14 @@ def main():
     tokenizer = Tokenizer.from_file(str(LLM_PATH / extra["tokenizer"])).compile()
     del ckpt
 
-    conv = Conversation(model, tokenizer, extra.get("context", 1024))
+    sft_context = extra.get("context", 1024)
+    context = sft_context if args.context is None else args.context
+    if args.context is not None and not 16 <= args.context <= model.max_context:
+        raise SystemExit(f"--context {args.context}: this model takes 16 to {model.max_context} tokens")
+    if context > sft_context:
+        print(f"context {context}: the model was fine-tuned on chats of up to {sft_context} tokens, so longer "
+              f"conversations are untested", flush=True)
+    conv = Conversation(model, tokenizer, context)
     print("compiling the decode step...", flush=True)
     start = time.time()
     conv.warm_up()

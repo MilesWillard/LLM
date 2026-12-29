@@ -113,8 +113,10 @@ uv run scripts/sample.py runs/my_run --draft runs/my_small_run --num-draft 4   #
 
 uv run scripts/data_prep/build_sft_dataset.py --dataset smol_smoltalk
 uv run scripts/sft.py runs/big_d1344 --run-name sft_v1                          # SFTConfig fields as flags
+uv run scripts/sft.py resume runs/sft_v1                                        # continue from its last checkpoint
 uv run scripts/sample.py runs/sft_v1 --prompt "What causes the seasons?"        # a chat reply
 uv run scripts/chat.py runs/sft_v1                                              # chat in the browser (CUDA)
+uv run scripts/chat.py runs/sft_v2 --context 32768                              # a longer window than SFT used (YaRN models)
 uv run scripts/data_prep/build_rl_dataset.py --dataset gsm8k
 uv run scripts/dapo.py runs/sft_v1 --run-name dapo_v1                           # DAPOConfig fields as flags
 uv run scripts/profile_decode.py runs/sft_v1 --out profiles/my_decode/fp32      # decode speed and memory (CUDA)
@@ -131,6 +133,7 @@ uv run modal deploy cloud/modal_train.py                       # once, and after
 uv run modal run --detach cloud/modal_sweep.py --phase lr      # see the script for the phases
 uv run modal run --detach cloud/modal_sft.py --step build --dataset smol_smoltalk          # SFT data on the volume
 uv run modal run --detach cloud/modal_sft.py --step train --args "runs/big_d1344 --run-name sft_v1"
+uv run modal run --detach cloud/modal_sft.py --step train --args "resume runs/sft_v1"      # continue a stopped run
 uv run modal run --detach cloud/modal_dapo.py --step build --dataset gsm8k
 uv run modal run --detach cloud/modal_dapo.py --step train --args "runs/sft_v1 --run-name dapo_v1"
 ```
