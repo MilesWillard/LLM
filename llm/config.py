@@ -18,6 +18,9 @@ class ModelConfig:
     head_size: int = field(init=False)
     hidden: int = 3072
     dropout: float = 0.0
+    # RoPE base: pair i of a head rotates by pos * rope_theta^(-2i/head_size). Checkpoints saved before
+    # this field existed used 10000, the default.
+    rope_theta: float = 10000.0
 
     def __post_init__(self):
         assert self.dim % self.heads == 0

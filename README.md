@@ -12,11 +12,11 @@ A decoder-only transformer written in PyTorch, growing step by step from a basic
 | Embedding | Lookup with a **hand-written backward pass** (scatter-add of gradients) |
 | Feed-forward | Gated (ReGLU-style): softplus gate × linear projection, then down projection |
 | Activation | Softplus ("smooth ReLU") with a **hand-written backward pass** |
-| Positional encoding | Rotary (RoPE), applied to Q and K in attention |
+| Positional encoding | Rotary (RoPE) on Q and K: a `Rotary` module holds half-width fp32 cos/sin tables (θ = `ModelConfig.rope_theta`), and the rotation runs in fp32 and rounds once |
 | Initialization | GPT-2 style, with scaled residual projections |
 | Tokenizer | Byte-level BPE (Hugging Face `tokenizers`); the current one is GPT-2's plus chat special tokens |
 | Training | Muon (compiled, on the hidden matrices) + AdamW (embeddings, output, gains), warmup + WSD or cosine schedule, bf16 autocast, `torch.compile`, gradient accumulation, resumable checkpoints, branching from the pre-decay checkpoint or any kept step |
-| Fine-tuning | SFT on chat data: chat template with `<|im_start|>`/`<|im_end|>`/role tokens, loss on the assistant's replies only, one conversation per row right-padded to 1024, dataset mixtures, never-trained chat-token rows reset before training |
+| Fine-tuning | SFT on chat data: chat template with `<|im_start|>`/`<|im_end|>`/role tokens, loss on the assistant's replies only, one conversation per row right-padded to 1024, dataset mixtures, never-trained chat-token rows reset before training. RL with checkable answers (**DAPO**: GSM8K and generated arithmetic): group-normalized advantages, clip-higher, token-level loss, dynamic sampling, overlong shaping, no KL or reference model; rollouts from a bf16 copy of the policy with one KV-cache position per row |
 | Inference | KV cache (bf16, stores the un-expanded GQA heads), decode step under `torch.compile` (`reduce-overhead`, eager prefill), temperature and top-p sampling; speculative decoding with a small draft model; a multi-turn **chat app in the browser** that keeps the KV cache across turns (each new turn is appended in one eager pass, decode stays compiled) |
 | Cloud | Data building, training, profiling and sampling on Modal GPUs |
 
@@ -37,7 +37,7 @@ Losses on different datasets and tokenizers aren't comparable. Run details are i
 ```
 llm/                     the library: imported, never run directly
   paths.py               every project folder, defined once
-  config.py              ModelConfig + PRESETS, TrainConfig, device/dtype
+  config.py              ModelConfig + PRESETS, TrainConfig, SFTConfig, DAPOConfig, device/dtype
   model.py               the transformer and its custom autograd Functions
   flash_attention.py     Triton FlashAttention, and flash_attention_cached: several new tokens against the KV cache
   flash_decode.py        Triton FlashDecoding: up to 8 new tokens against the KV cache (decoding, speculative verify, RL rollouts with one position per row)
@@ -45,10 +45,12 @@ llm/                     the library: imported, never run directly
   shards.py              writing token shards + done/ records of what's been built
   data.py                token shards -> batches (one dataset or a mixture), evaluation windows, dataset stats
   sft_data.py            SFT: chat template, loss masks, SFT dataset registry, padded conversation batches
+  rl_data.py             RL: problems with a numeric answer (GSM8K, math_story, generated arith1..5), prompts, the reward
   train_utils.py         checkpoints, LR schedules, evaluation, CSV logs, plots
 scripts/                 things you run
   pretrain.py            new / resume / branch a pretraining run
   sft.py                 supervised fine-tuning of a pretrained export on chat data
+  dapo.py                DAPO reinforcement learning of an SFT model on checkable problems (--baseline: pass rates only)
   sample.py              generate text from a checkpoint (chat template + stop at <|im_end|> for SFT models)
   chat.py, chat.html     multi-turn chat with an SFT model in the browser, one KV cache per conversation
   profile_pretrain.py    speed and memory profile of real training steps
@@ -60,12 +62,13 @@ scripts/                 things you run
     tokenize_dataset.py  text/ -> data/datasets/<ds>/tokens/<tokenizer>/
     build_dataset.py     Hugging Face -> tokens directly, no text (FineWeb-Edu)
     build_sft_dataset.py Hugging Face chat dataset -> data/datasets/<ds>/sft/<tokenizer>/ (tokens, learn flags)
+    build_rl_dataset.py  Hugging Face math dataset -> data/datasets/<ds>/rl/<split>.jsonl (question, answer)
 cloud/                   (not kept in git) the same jobs on Modal (modal_data, modal_train, modal_profile, modal_sample),
                          plus modal_sweep: hyperparameter / scaling-law sweeps of many runs in parallel,
                          modal_decode_bench: sampling speed and correctness,
                          modal_profile_decode: profile_decode.py on Modal,
-                         modal_position_loss: validation loss at each position in the context window, and
-                         modal_sft: SFT data builds and fine-tuning runs
+                         modal_sft: SFT data builds and fine-tuning runs, and
+                         modal_dapo: RL problem builds, baseline pass rates and DAPO runs
 scratch/                 experiments, not kept in git
 data/
   tokenizers/<name>.json
@@ -107,6 +110,8 @@ uv run scripts/data_prep/build_sft_dataset.py --dataset smol_smoltalk
 uv run scripts/sft.py runs/big_d1344 --run-name sft_v1                          # SFTConfig fields as flags
 uv run scripts/sample.py runs/sft_v1 --prompt "What causes the seasons?"        # a chat reply
 uv run scripts/chat.py runs/sft_v1                                              # chat in the browser (CUDA)
+uv run scripts/data_prep/build_rl_dataset.py --dataset gsm8k
+uv run scripts/dapo.py runs/sft_v1 --run-name dapo_v1                           # DAPOConfig fields as flags
 uv run scripts/profile_decode.py runs/sft_v1 --out profiles/my_decode/fp32      # decode speed and memory (CUDA)
 ```
 
@@ -121,4 +126,6 @@ uv run modal deploy cloud/modal_train.py                       # once, and after
 uv run modal run --detach cloud/modal_sweep.py --phase lr      # see the script for the phases
 uv run modal run --detach cloud/modal_sft.py --step build --dataset smol_smoltalk          # SFT data on the volume
 uv run modal run --detach cloud/modal_sft.py --step train --args "runs/big_d1344 --run-name sft_v1"
+uv run modal run --detach cloud/modal_dapo.py --step build --dataset gsm8k
+uv run modal run --detach cloud/modal_dapo.py --step train --args "runs/sft_v1 --run-name dapo_v1"
 ```

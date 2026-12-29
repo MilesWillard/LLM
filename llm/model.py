@@ -79,6 +79,40 @@ class Linear(nn.Module):
         else:
             return y
         
+class Rotary(nn.Module):
+    """Rotary position embedding (RoPE): the cos/sin tables for one head size, built once up to max_context.
+
+    Pair i of a head is (x[i], x[i + d/2]) (the split-half layout), rotated by the angle pos * inv_freq[i],
+    where inv_freq[i] = theta^(-2i/d). The tables are fp32, (max_context, d/2): only the d/2 distinct angles,
+    not duplicated to the full head size. Non-persistent buffers: they follow model.to(device) (and
+    model.to(dtype), like any float buffer) and aren't saved in checkpoints. Context extension
+    (position interpolation, YaRN) only changes inv_freq, plus a scale on cos and sin, so it belongs here."""
+    def __init__(self, head_size: int, max_context: int, theta: float = 10000.0):
+        super().__init__()
+        assert head_size % 2 == 0
+        inv_freq = 1.0 / (theta ** (torch.arange(0, head_size, 2, dtype=torch.float32) / head_size))
+        angles = torch.outer(torch.arange(max_context, dtype=torch.float32), inv_freq)  # (max_context, d/2)
+        self.register_buffer("cos", angles.cos(), persistent=False)
+        self.register_buffer("sin", angles.sin(), persistent=False)
+
+    def forward(self, context: int, pos=None):
+        """cos, sin for these positions, shaped to broadcast against (batch, context, heads, d/2).
+        pos None means 0..context-1: (context, 1, d/2). A long tensor of length context, or (batch, context)
+        for one position per row, gathers those rows: (context, 1, d/2) or (batch, context, 1, d/2)."""
+        if pos is None:
+            return self.cos[:context, None], self.sin[:context, None]
+        return self.cos[pos].unsqueeze(-2), self.sin[pos].unsqueeze(-2)
+
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Rotate each pair (x1, x2) = (x[..., i], x[..., i + d/2]) of x (batch, context, heads, d) by its angle.
+    Computed in fp32 and rounded to x's dtype once at the end. Compiled, Inductor fuses all of it into one
+    pass over x that keeps the fp32 values in registers, so it costs the same as a bf16 rotation, and
+    bf16 Q and K stay bf16 for the attention kernel."""
+    x1, x2 = x.float().chunk(2, dim=-1)
+    return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(x.dtype)
+
+
 class MaskedAttention(nn.Module):
     def __init__(self,heads,dim,dk,dv,kv_heads=None):
         super().__init__()
@@ -122,21 +156,6 @@ class MaskedAttention(nn.Module):
         if free:
             self.cache_k = self.cache_v = None
 
-    def rotate_half(self,x: torch.Tensor) -> torch.Tensor:
-        # Splits along `dim` into two contiguous halves without copying data
-        x1, x2 = x.chunk(2, dim=-1)
-        return torch.cat((-x2, x1), dim=-1)
-
-    def apply_rotary_pos_emb(self,q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
-        # q, k shape: (batch, context, head, dim); cos, sin: (1, context, 1, dim), already in q's dtype
-        # (Transformer.forward casts them), so q and k stay bf16 under autocast instead of being
-        # promoted to fp32 and cast back to bf16 by flash_attention.
-
-        # Broadcasted element-wise rotation
-        q_embed = (q * cos) + (self.rotate_half(q) * sin)
-        k_embed = (k * cos) + (self.rotate_half(k) * sin)
-        return q_embed, k_embed
-
     def forward(self,x,cos,sin,pos=None):
         # pos: with the KV cache on, the positions of these C tokens (consecutive, a long tensor of length C, or
         # (B, C) when each row is at its own position).
@@ -149,7 +168,8 @@ class MaskedAttention(nn.Module):
         Q = Q.view(B, C, H, dk)
         K = K.view(B, C, Hkv, dk)
         V = V.view(B, C, Hkv, dv)
-        Q, K = self.apply_rotary_pos_emb(Q,K,cos,sin)
+        # cos, sin: from Transformer.rope, built once per forward for these positions and shared by every layer
+        Q, K = apply_rope(Q, cos, sin), apply_rope(K, cos, sin)
         if self.use_cache:
             # Attention with the cache runs in the cache's dtype (bf16 by default), whatever the weights are
             Q, K, V = (t.to(self.cache_k.dtype) for t in (Q, K, V))
@@ -234,13 +254,9 @@ class Transformer(nn.Module):
         for block in self.blocks:
             nn.init.normal_(block.attention.w_o, mean=0.0, std=0.02 / math.sqrt(2 * layers))
             nn.init.normal_(block.feed_forward.end.weights, mean=0.0, std=0.02 / math.sqrt(2 * layers))
-        # RoPE cos/sin depend only on position and head size, so build them once here, in fp32, up to
-        # max_context. Non-persistent buffers move with model.to(device) but aren't saved in checkpoints,
-        # so checkpoints from before this change still load.
+        # RoPE tables depend only on position and head size: built once, up to max_context
         self.max_context = max_context
-        cos, sin = self.precompute_freqs_cis(dk, max_context)
-        self.register_buffer("rope_cos", cos, persistent=False)
-        self.register_buffer("rope_sin", sin, persistent=False)
+        self.rope = Rotary(dk, max_context, self.cfg.rope_theta)
 
     def setup_cache(self, batch_size, max_len=None, device=None, dtype=None):
         """Turn on the KV cache in every layer for generation. The prefill is model(prompt); after it,
@@ -256,18 +272,6 @@ class Transformer(nn.Module):
         for block in self.blocks:
             block.attention.reset_cache(free)
 
-    def precompute_freqs_cis(self,dim: int, max_seq_len: int, theta: float = 10000.0):
-        # Compute inverse frequencies for half the dimension: shape (dim // 2,)
-        freqs = 1.0 / (theta ** (torch.arange(0, dim, 2).float() / dim))
-        
-        # Outer product with positions: shape (max_seq_len, dim // 2)
-        t = torch.arange(max_seq_len, dtype=torch.float32)
-        freqs = torch.outer(t, freqs)
-        
-        # Duplicate to match full `dim` for split-half multiplication: shape (1, max_seq_len, 1, dim)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        return emb.cos()[None, :, None, :], emb.sin()[None, :, None, :]
-                       
     def forward(self,x,targets=None,pos=None):
         x = self.embed(x)
         context = x.shape[1]
@@ -280,16 +284,7 @@ class Transformer(nn.Module):
             assert context <= attn.cache_k.shape[2], "more tokens than the KV cache holds"
         else:
             assert pos is None, "pos needs the KV cache: call setup_cache first"
-        # Slice to this context, and cast to the dtype Q and K will have: bf16 under autocast, else fp32.
-        # The cast is of a (context, head_size) table, once per forward, not of Q and K in every layer.
-        qk_dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
-        if pos is None:
-            cos = self.rope_cos[:, :context].to(qk_dtype)
-            sin = self.rope_sin[:, :context].to(qk_dtype)
-        else:
-            p = pos if pos.dim() == 2 else pos[None]
-            cos = self.rope_cos[0, p].to(qk_dtype)  # (1 or batch, context, 1, head_size)
-            sin = self.rope_sin[0, p].to(qk_dtype)
+        cos, sin = self.rope(context, pos)  # fp32, for every layer
         for block in self.blocks:
             x = block(x,cos,sin,pos)
         x = self.RMS(x)
